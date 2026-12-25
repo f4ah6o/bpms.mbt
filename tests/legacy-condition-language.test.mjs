@@ -150,38 +150,83 @@ test("document-level definitions@expressionLanguage is preserved (not overwritte
   const legCond = legacyRes.find((c) => c.flow_id === "f_inherited");
   assert.ok(legCond);
   assert.equal(legCond.ok, false, "Legacy IR inheriting document-level expressionLanguage=javascript must not evaluate as FEEL");
+
+  // 3. IR with condition_language: "" (inherits doc language) and no canonical_ir, when XML is unparseable -> must fail closed (not default to FEEL)
+  const emptyLangNoDocMetaIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    process_id: "proc_doc_lang",
+    name: "proc_doc_lang",
+    is_executable: true,
+    nodes: currentIr.nodes,
+    flows: currentIr.flows.map((f) => ({ ...f, condition_language: "" })),
+  };
+  const unverifiedDocRes = evaluateXorConditions(
+    "<broken-xml",
+    { approved: true },
+    ["f_inherited"],
+    emptyLangNoDocMetaIr,
+  );
+  assert.equal(unverifiedDocRes.length, 1);
+  assert.equal(unverifiedDocRes[0].flow_id, "f_inherited");
+  assert.equal(unverifiedDocRes[0].ok, false);
+  assert.equal(unverifiedDocRes[0].error_kind, "missing-condition-language");
 });
 
-test("partial or unrecoverable legacy IR fails closed with missing-condition-language without falling back to FEEL or raw XML", () => {
-  // Flow f_orphan exists in legacy IR without condition_language, but does not exist in XML
-  const partialLegacyIr = {
+test("partial, mismatched-process, or unrecoverable legacy IR fails closed with missing-condition-language without falling back to FEEL or raw XML", () => {
+  // 1. Mixed partial recovery: f_js exists in XML (javascript -> unsupported), f_orphan does not exist in XML -> missing-condition-language
+  const mixedLegacyIr = {
     ir_version: "bpmn.mbt/process-ir@1",
     process_id: "proc_legacy_lang",
     name: "proc_legacy_lang",
     is_executable: true,
     nodes: [],
     flows: [
+      { id: "f_js", source: "gw1", target: "t_yes", condition_expr: "approved = true", is_default: false },
       { id: "f_orphan", source: "gw1", target: "t_yes", condition_expr: "approved = true", is_default: false },
     ],
   };
 
-  const partialRes = evaluateXorConditions(
+  const mixedRes = evaluateXorConditions(
     LEGACY_NON_FEEL_XML,
     { approved: true },
-    ["f_orphan"],
-    partialLegacyIr,
+    ["f_js", "f_orphan"],
+    mixedLegacyIr,
   );
-  assert.equal(partialRes.length, 1);
-  assert.equal(partialRes[0].flow_id, "f_orphan");
-  assert.equal(partialRes[0].ok, false);
-  assert.equal(partialRes[0].error_kind, "missing-condition-language");
+  const orphanRow = mixedRes.find((c) => c.flow_id === "f_orphan");
+  const jsRow = mixedRes.find((c) => c.flow_id === "f_js");
+  assert.ok(orphanRow && jsRow);
+  assert.equal(orphanRow.ok, false);
+  assert.equal(orphanRow.error_kind, "missing-condition-language");
+  assert.equal(jsRow.ok, false);
 
-  // Unparseable XML with legacy IR must also fail closed per-flow (no raw XML fallback)
+  // 2. Mismatched process_id must NOT fall back to processes[0] in XML
+  const mismatchedProcIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    process_id: "nonexistent_proc",
+    name: "nonexistent_proc",
+    is_executable: true,
+    nodes: [],
+    flows: [
+      { id: "f_js", source: "gw1", target: "t_yes", condition_expr: "approved = true", is_default: false },
+    ],
+  };
+  const mismatchRes = evaluateXorConditions(
+    LEGACY_NON_FEEL_XML,
+    { approved: true },
+    ["f_js"],
+    mismatchedProcIr,
+  );
+  assert.equal(mismatchRes.length, 1);
+  assert.equal(mismatchRes[0].flow_id, "f_js");
+  assert.equal(mismatchRes[0].ok, false);
+  assert.equal(mismatchRes[0].error_kind, "missing-condition-language");
+
+  // 3. Unparseable XML with legacy IR must also fail closed per-flow (no raw XML fallback)
   const unparseableRes = evaluateXorConditions(
     "<not-valid-xml",
     { approved: true },
     ["f_orphan"],
-    partialLegacyIr,
+    mixedLegacyIr,
   );
   assert.equal(unparseableRes.length, 1);
   assert.equal(unparseableRes[0].flow_id, "f_orphan");

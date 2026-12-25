@@ -8,11 +8,11 @@
  *     processes can never leak errors or exhaust the document expression budget.
  *   - Preserves document-level `<bpmn:definitions expressionLanguage="...">` from
  *     canonical IR (or recovered XML) instead of overwriting it with FEEL.
- *   - For legacy persisted definitions whose IR flows omit `condition_language`,
- *     recovers per-flow condition language and document expressionLanguage from `xml`
- *     via @f12o/bpmn's canonical `exportProcessIR` (scoped to `ir.process_id`) and
- *     fails closed (never defaulting to FEEL and never falling back to unscoped raw XML)
- *     for any flow whose language cannot be recovered.
+ *   - For legacy persisted definitions whose IR flows omit `condition_language`
+ *     or lack document-level `expression_language` metadata, recovers languages from
+ *     `xml` via @f12o/bpmn's canonical `exportProcessIR` (strictly scoped to
+ *     `ir.process_id`) and fails closed (never defaulting to FEEL and never falling
+ *     back to unscoped raw XML) for any flow whose effective language cannot be verified.
  *   - No eval, arbitrary script execution, or variable mutation.
  */
 import * as bpmn from "@f12o/bpmn";
@@ -42,13 +42,15 @@ function recoverConditionLanguagesFromXml(xml, processId) {
   }
   try {
     const doc = bpmn.parse(xml);
+    const hasProcessId = typeof processId === "string" && processId.length > 0;
     const canonicalIr = bpmn.exportProcessIR(
       doc,
-      typeof processId === "string" && processId.length > 0 ? { processId } : undefined,
+      hasProcessId ? { processId } : undefined,
     );
-    const proc =
-      (canonicalIr?.processes ?? []).find((p) => !processId || p.id === processId) ??
-      canonicalIr?.processes?.[0];
+    const processes = Array.isArray(canonicalIr?.processes) ? canonicalIr.processes : [];
+    const proc = hasProcessId
+      ? processes.find((p) => p.id === processId) ?? null
+      : processes[0] ?? null;
     if (!proc || !Array.isArray(proc.flows)) return null;
     const langByFlowId = new Map();
     for (const f of proc.flows) {
@@ -64,6 +66,20 @@ function recoverConditionLanguagesFromXml(xml, processId) {
   } catch {
     return null;
   }
+}
+
+function hasAuthoritativeDocLangMetadata(ir) {
+  if (typeof ir?.expression_language === "string" && ir.expression_language.trim().length > 0) {
+    return true;
+  }
+  if (
+    ir?.canonical_ir &&
+    typeof ir.canonical_ir === "object" &&
+    Object.hasOwn(ir.canonical_ir, "expression_language")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function resolveDocumentExpressionLanguage(ir, recovered) {
@@ -93,9 +109,7 @@ function buildScopedConditionXml(ir, flowSet, rawXml) {
   }
 
   const needsFlowRecovery = flows.some((f) => typeof f.condition_language !== "string");
-  const hasDocLangMetadata =
-    typeof ir?.expression_language === "string" ||
-    (ir?.canonical_ir !== undefined && ir?.canonical_ir !== null);
+  const hasDocLangMetadata = hasAuthoritativeDocLangMetadata(ir);
   const needsDocLangRecovery =
     !hasDocLangMetadata &&
     flows.some((f) => typeof f.condition_language !== "string" || f.condition_language.trim() === "");
@@ -109,7 +123,13 @@ function buildScopedConditionXml(ir, flowSet, rawXml) {
   const evaluableFlows = [];
   for (const f of flows) {
     if (typeof f.condition_language === "string") {
-      evaluableFlows.push({ flow: f, resolvedLang: f.condition_language.trim() });
+      const explicitLang = f.condition_language.trim();
+      if (explicitLang.length === 0 && needsDocLangRecovery && !recovered) {
+        // Flow inherits document-level expressionLanguage, which could not be verified from XML.
+        missingLanguageFlowIds.push(f.id);
+      } else {
+        evaluableFlows.push({ flow: f, resolvedLang: explicitLang });
+      }
     } else if (recovered && recovered.langByFlowId.has(f.id)) {
       evaluableFlows.push({ flow: f, resolvedLang: recovered.langByFlowId.get(f.id) });
     } else {
