@@ -15,6 +15,92 @@ function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
 }
 
+function deepFreeze(value) {
+  if (value === null || typeof value !== "object") return value;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item);
+  } else {
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+  }
+  return value;
+}
+
+/**
+ * Synchronously validates and deep-clones a mutable caller JSON object before any `await`,
+ * returning an immutable frozen snapshot so receipt hashing, FEEL evaluation, retries,
+ * persistence, and response construction all observe the exact same data.
+ */
+function snapshotJsonObject(raw, fieldName) {
+  if (raw === undefined) {
+    return { ok: true, value: deepFreeze({}) };
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error_code: "invalid-input",
+      error_message: `${fieldName} must be a plain JSON object`,
+    };
+  }
+  const seen = new Set();
+  function cloneValue(val, path) {
+    if (val === null || typeof val === "boolean" || typeof val === "string") {
+      return val;
+    }
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        throw new Error(`${path} contains non-finite number (${val})`);
+      }
+      return val;
+    }
+    if (typeof val === "bigint" || typeof val === "symbol" || typeof val === "function") {
+      throw new Error(`${path} contains unsupported type (${typeof val})`);
+    }
+    if (typeof val !== "object") {
+      throw new Error(`${path} contains unsupported value`);
+    }
+    if (seen.has(val)) {
+      throw new Error(`${path} contains a circular reference`);
+    }
+    if (Array.isArray(val)) {
+      seen.add(val);
+      const out = [];
+      for (let i = 0; i < val.length; i += 1) {
+        if (!(i in val) || val[i] === undefined) {
+          throw new Error(`${path}[${i}] must not be undefined or sparse`);
+        }
+        out.push(cloneValue(val[i], `${path}[${i}]`));
+      }
+      seen.delete(val);
+      return out;
+    }
+    const proto = Object.getPrototypeOf(val);
+    if (proto !== Object.prototype && proto !== null) {
+      const ctorName = val.constructor?.name || "non-plain object";
+      throw new Error(`${path} must be a plain JSON object (got ${ctorName})`);
+    }
+    seen.add(val);
+    const out = {};
+    for (const key of Object.keys(val)) {
+      const propVal = val[key];
+      if (propVal === undefined) continue;
+      out[key] = cloneValue(propVal, `${path}.${key}`);
+    }
+    seen.delete(val);
+    return out;
+  }
+  try {
+    const cloned = cloneValue(raw, fieldName);
+    return { ok: true, value: deepFreeze(cloned) };
+  } catch (err) {
+    return {
+      ok: false,
+      error_code: "invalid-input",
+      error_message: err?.message || `Invalid ${fieldName}`,
+    };
+  }
+}
+
 function withActiveNodes(snapshot, variables) {
   const activeNodes = [...new Set((snapshot.tokens ?? []).map((t) => t.node_id))];
   return {
@@ -227,6 +313,23 @@ export class BpmsRuntime {
     actor = "local-user",
     variables = {},
   }) {
+    const varsSnap = snapshotJsonObject(variables, "variables");
+    if (!varsSnap.ok) {
+      return {
+        ok: false,
+        error_code: varsSnap.error_code,
+        error_message: varsSnap.error_message,
+      };
+    }
+    const immutableVariables = varsSnap.value;
+    const commandPayload = deepFreeze({
+      op: "start",
+      definitionVersionId,
+      instanceId,
+      actor,
+      variables: immutableVariables,
+    });
+
     const def = await this.store.getDefinition(definitionVersionId);
     if (!def) {
       return {
@@ -236,7 +339,6 @@ export class BpmsRuntime {
       };
     }
     const observedTimeMs = this.clock();
-    const commandPayload = { op: "start", definitionVersionId, instanceId, actor, variables };
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
@@ -249,7 +351,7 @@ export class BpmsRuntime {
         incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
-        return { ok: true, replayed: true, ...existingReceipt.response };
+        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
       }
       return {
         ok: false,
@@ -258,7 +360,7 @@ export class BpmsRuntime {
       };
     }
 
-    const conditions = evaluateXorConditions(def.xml, variables);
+    const conditions = evaluateXorConditions(def.xml, immutableVariables);
     const plan = invokeKernel({
       op: "start_instance",
       ir: def.ir,
@@ -278,7 +380,7 @@ export class BpmsRuntime {
       };
     }
 
-    const nextInstance = withActiveNodes(plan.snapshot, variables);
+    const nextInstance = withActiveNodes(plan.snapshot, immutableVariables);
     const response = { instance: nextInstance, transitions: plan.transitions };
     const commit = await this.store.commitPlan({
       instanceId,
@@ -291,11 +393,11 @@ export class BpmsRuntime {
       response,
     });
     if (!commit.ok) return commit;
-    return { ok: true, replayed: commit.replayed, ...commit.response };
+    return { ok: true, replayed: commit.replayed, ...structuredClone(commit.response) };
   }
 
   async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd"), expectedRevision = null }) {
-    const commandPayload = { op: "claim", instanceId, activationId, actor, actorRole };
+    const commandPayload = deepFreeze({ op: "claim", instanceId, activationId, actor, actorRole });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
@@ -308,7 +410,7 @@ export class BpmsRuntime {
         incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
-        return { ok: true, replayed: true, ...existingReceipt.response };
+        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
       }
       return {
         ok: false,
@@ -348,7 +450,7 @@ export class BpmsRuntime {
       response,
     });
     if (!commit.ok) return commit;
-    return { ok: true, replayed: commit.replayed, ...commit.response };
+    return { ok: true, replayed: commit.replayed, ...structuredClone(commit.response) };
   }
 
   async completeWorkItem({
@@ -360,7 +462,23 @@ export class BpmsRuntime {
     commandId = makeId("cmd"),
     expectedRevision = null,
   }) {
-    const commandPayload = { op: "complete", instanceId, activationId, actor, actorRole, input };
+    const inputSnap = snapshotJsonObject(input, "input");
+    if (!inputSnap.ok) {
+      return {
+        ok: false,
+        error_code: inputSnap.error_code,
+        error_message: inputSnap.error_message,
+      };
+    }
+    const immutableInput = inputSnap.value;
+    const commandPayload = deepFreeze({
+      op: "complete",
+      instanceId,
+      activationId,
+      actor,
+      actorRole,
+      input: immutableInput,
+    });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
@@ -373,7 +491,7 @@ export class BpmsRuntime {
         incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
-        return { ok: true, replayed: true, ...existingReceipt.response };
+        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
       }
       return {
         ok: false,
@@ -400,10 +518,11 @@ export class BpmsRuntime {
       const observedTimeMs = this.clock();
 
       const item = inst.work_items.find((w) => w.activation_id === activationId);
+      const clonedInput = structuredClone(immutableInput);
       const nextVariables = {
         ...(inst.variables ?? {}),
-        ...input,
-        ...(item ? { [`branch_${item.node_id}`]: structuredClone(input) } : {}),
+        ...clonedInput,
+        ...(item ? { [`branch_${item.node_id}`]: structuredClone(immutableInput) } : {}),
       };
 
       const conditions = evaluateXorConditions(def.xml, nextVariables);
@@ -447,7 +566,7 @@ export class BpmsRuntime {
       });
 
       if (commit.ok) {
-        return { ok: true, replayed: commit.replayed, ...commit.response };
+        return { ok: true, replayed: commit.replayed, ...structuredClone(commit.response) };
       }
       if (commit.error_code === "revision-conflict" && expectedRevision === null) {
         continue;
