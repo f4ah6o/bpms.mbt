@@ -92,7 +92,11 @@ test("canonical Process IR supports custom namespace prefixes and multi-process 
   const defaultExecutable = parseProcessIr(xml);
   assert.equal(defaultExecutable.process_id, "Proc_B");
 
-  const selectedA = parseProcessIr(xml, { processId: "Proc_A" });
+  assert.throws(
+    () => parseProcessIr(xml, { processId: "Proc_A" }),
+    (err) => err?.code === "non-executable-process",
+  );
+  const selectedA = parseProcessIr(xml, { processId: "Proc_A", allowNonExecutable: true });
   assert.equal(selectedA.process_id, "Proc_A");
   assert.deepEqual(
     selectedA.nodes.map((n) => n.id),
@@ -303,4 +307,87 @@ test("explicit multi-process selection, diagnostics, FEEL isolation, distinct ve
   assert.equal(restored.instances, 1);
   assert.ok(await restoredStore.getDefinition(depAlpha.definition.definitionVersionId));
   assert.ok(await restoredStore.getDefinition(depBeta.definition.definitionVersionId));
+});
+
+test("parseProcessIr and adaptCanonicalProcessIr enforce explicit multi-process selection consistently with inspectBpmnXml", () => {
+  assert.throws(
+    () => parseProcessIr(MULTI_EXEC_XML),
+    (err) => err?.code === "ambiguous-process-selection",
+    "parseProcessIr must reject ambiguous multi-executable XML instead of silently picking first process",
+  );
+
+  const fullCanonicalIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    processes: [
+      { id: "proc_alpha", name: "Alpha", is_executable: true, nodes: [], flows: [] },
+      { id: "proc_beta", name: "Beta", is_executable: true, nodes: [], flows: [] },
+    ],
+  };
+  assert.throws(
+    () => adaptCanonicalProcessIr(fullCanonicalIr),
+    (err) => err?.code === "ambiguous-process-selection",
+    "adaptCanonicalProcessIr must reject ambiguous multi-executable canonical IR when processId is omitted",
+  );
+
+  assert.throws(
+    () => parseProcessIr(MULTI_EXEC_XML, { processId: "proc_doc_only" }),
+    (err) => err?.code === "non-executable-process",
+  );
+  assert.throws(
+    () => parseProcessIr(MULTI_EXEC_XML, { processId: "proc_missing" }),
+    (err) => err?.code === "unknown-process",
+  );
+});
+
+test("FEEL evaluation is scoped to selected process only and unaffected by non-selected process expression budget exhaustion", async () => {
+  // Build a non-selected process with 270 conditionExpressions (> 256 document budget in @f12o/bpmn/expressions)
+  const noisyFlows = Array.from({ length: 270 }, (_, i) => `
+    <bpmn:sequenceFlow id="noise_f_${i}" sourceRef="n_gw" targetRef="n_end">
+      <bpmn:conditionExpression>missingVar_${i} = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>`).join("");
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpms="https://f4ah6o.github.io/bpms/ns"
+                  expressionLanguage="https://www.omg.org/spec/DMN/20191111/FEEL/"
+                  id="Defs_FeelBudget">
+  <bpmn:process id="proc_noisy" isExecutable="true">
+    <bpmn:startEvent id="n_start"/>
+    <bpmn:exclusiveGateway id="n_gw"/>
+    <bpmn:endEvent id="n_end"/>
+    <bpmn:sequenceFlow id="n_f0" sourceRef="n_start" targetRef="n_gw"/>
+    ${noisyFlows}
+  </bpmn:process>
+  <bpmn:process id="proc_target" isExecutable="true">
+    <bpmn:startEvent id="t_start"/>
+    <bpmn:exclusiveGateway id="t_xor" default="t_f_no"/>
+    <bpmn:userTask id="t_task" name="Target Task">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.return@1"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="t_end_ok"/>
+    <bpmn:endEvent id="t_end_no"/>
+    <bpmn:sequenceFlow id="t_f0" sourceRef="t_start" targetRef="t_xor"/>
+    <bpmn:sequenceFlow id="t_f_yes" sourceRef="t_xor" targetRef="t_task">
+      <bpmn:conditionExpression>approved = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="t_f_no" sourceRef="t_xor" targetRef="t_end_no"/>
+    <bpmn:sequenceFlow id="t_f_done" sourceRef="t_task" targetRef="t_end_ok"/>
+  </bpmn:process>
+</bpmn:definitions>`;
+
+  const store = new MemoryBpmsStore();
+  const runtime = new BpmsRuntime({ store, clock: () => 1_750_000_000_000 });
+  const dep = await runtime.deployDefinition({ xml, processId: "proc_target" });
+  assert.equal(dep.ok, true);
+
+  const started = await runtime.startInstance({
+    definitionVersionId: dep.definition.definitionVersionId,
+    instanceId: "inst-feel-budget-1",
+    variables: { approved: true },
+  });
+  assert.equal(started.ok, true, `Expected proc_target to start cleanly despite 270 expressions in proc_noisy, got: ${started.error_code} ${started.error_message}`);
+  assert.equal(started.instance.work_items.length, 1);
+  assert.equal(started.instance.work_items[0].node_id, "t_task");
 });

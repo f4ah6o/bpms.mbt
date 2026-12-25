@@ -53,33 +53,125 @@ export function listBpmnProcesses(xml) {
   }));
 }
 
+function createProcessSelectionError(diag, availableProcesses = []) {
+  const err = new Error(diag.reason || diag.code);
+  err.code = diag.code;
+  err.diagnostics = [diag];
+  err.availableProcesses = availableProcesses;
+  return err;
+}
+
+/**
+ * Shared process selection contract used consistently across `adaptCanonicalProcessIr`,
+ * `parseProcessIr`, `inspectBpmnXml`, `validateDefinition`, and `deployDefinition`.
+ * Never silently picks the first executable process when multiple executable processes exist.
+ */
+function selectProcessFromCanonicalIr(canonicalIr, options = {}) {
+  const diagnostics = [];
+  const irVersion = canonicalIr?.ir_version ?? SUPPORTED_IR_VERSION;
+  if (irVersion !== SUPPORTED_IR_VERSION) {
+    diagnostics.push({
+      element_id: "",
+      code: "unsupported-ir-version",
+      reason: `Unsupported Process IR version '${irVersion}' (expected '${SUPPORTED_IR_VERSION}')`,
+      fix: `Sync a compatible @f12o/bpmn exporter producing '${SUPPORTED_IR_VERSION}'`,
+    });
+    return { ok: false, irVersion, proc: null, availableProcesses: [], diagnostics };
+  }
+
+  const allProcesses = Array.isArray(canonicalIr?.processes) ? canonicalIr.processes : [];
+  const availableProcesses = allProcesses.map((p) => ({
+    id: p.id ?? "",
+    name: p.name || p.id || "",
+    is_executable: Boolean(p.is_executable),
+  }));
+
+  const idCounts = new Map();
+  for (const p of allProcesses) {
+    const pid = p.id ?? "";
+    if (!pid) continue;
+    idCounts.set(pid, (idCounts.get(pid) ?? 0) + 1);
+  }
+  for (const [dupId, count] of idCounts.entries()) {
+    if (count > 1) {
+      diagnostics.push({
+        element_id: dupId,
+        code: "duplicate-process-id",
+        reason: `Duplicate BPMN process ID '${dupId}' appears ${count} times in the same definitions document`,
+        fix: "Assign a unique id attribute to every <bpmn:process> element",
+      });
+    }
+  }
+
+  const requestedProcessId =
+    typeof options.processId === "string" && options.processId.trim().length > 0
+      ? options.processId.trim()
+      : null;
+  const allowNonExecutable = Boolean(options.allowNonExecutable);
+
+  let proc = null;
+  if (requestedProcessId) {
+    const matched = allProcesses.find((p) => p.id === requestedProcessId) ?? null;
+    if (!matched) {
+      const availableList = availableProcesses.map((p) => p.id).filter(Boolean).join(", ") || "(none)";
+      diagnostics.push({
+        element_id: requestedProcessId,
+        code: "unknown-process",
+        reason: `Process '${requestedProcessId}' was not found in BPMN definitions (available: ${availableList})`,
+        fix: `Select one of the available executable processes: ${availableList}`,
+      });
+    } else if (!matched.is_executable && !allowNonExecutable) {
+      diagnostics.push({
+        element_id: requestedProcessId,
+        code: "non-executable-process",
+        reason: `Selected process '${requestedProcessId}' has isExecutable="false" and cannot be deployed`,
+        fix: `Set isExecutable="true" on <bpmn:process id="${requestedProcessId}"> or select an executable process`,
+      });
+    } else {
+      proc = matched;
+    }
+  } else {
+    const executables = allProcesses.filter((p) => p.is_executable);
+    if (executables.length === 0) {
+      diagnostics.push({
+        element_id: "",
+        code: "no-executable-process",
+        reason: 'No executable <bpmn:process isExecutable="true"> found in BPMN definitions',
+        fix: 'Mark a process with isExecutable="true" before deploying',
+      });
+    } else if (executables.length > 1) {
+      const ids = executables.map((p) => p.id).filter(Boolean).join(", ");
+      diagnostics.push({
+        element_id: "",
+        code: "ambiguous-process-selection",
+        reason: `Multiple executable processes found (${ids}); explicit processId is required`,
+        fix: `Pass processId explicitly (one of: ${ids})`,
+      });
+    } else {
+      proc = executables[0];
+    }
+  }
+
+  return {
+    ok: diagnostics.length === 0 && proc !== null,
+    irVersion,
+    proc: diagnostics.length === 0 ? proc : null,
+    availableProcesses,
+    diagnostics,
+  };
+}
+
 /**
  * Adapts canonical `bpmn.mbt/process-ir@1` output to the BPMS MoonBit engine's
  * ProcessIr schema while preserving `ir_version` and `canonical_ir`.
+ * Enforces explicit multi-process selection consistently with `inspectBpmnXml`.
  */
 export function adaptCanonicalProcessIr(canonicalIr, options = {}) {
-  const irVersion = canonicalIr?.ir_version ?? SUPPORTED_IR_VERSION;
-  if (irVersion !== SUPPORTED_IR_VERSION) {
-    const err = new Error(
-      `Unsupported Process IR version '${irVersion}' (expected '${SUPPORTED_IR_VERSION}')`,
-    );
-    err.code = "unsupported-ir-version";
-    throw err;
+  const selection = selectProcessFromCanonicalIr(canonicalIr, options);
+  if (!selection.ok) {
+    throw createProcessSelectionError(selection.diagnostics[0], selection.availableProcesses);
   }
-  const processes = Array.isArray(canonicalIr?.processes) ? canonicalIr.processes : [];
-  let proc = null;
-  if (options.processId) {
-    proc = processes.find((p) => p.id === options.processId) ?? null;
-  } else {
-    proc = processes.find((p) => p.is_executable) ?? processes[0] ?? null;
-  }
-  if (!proc) {
-    return {
-      ...emptyProcessIr(),
-      ir_version: irVersion,
-      canonical_ir: canonicalIr ?? null,
-    };
-  }
+  const { irVersion, proc } = selection;
 
   const nodes = (proc.nodes ?? []).map((node) => {
     let candidate_role = "";
@@ -117,6 +209,7 @@ export function adaptCanonicalProcessIr(canonicalIr, options = {}) {
     source: flow.source ?? "",
     target: flow.target ?? "",
     condition_expr: flow.condition?.expression ? String(flow.condition.expression).trim() : "",
+    condition_language: flow.condition?.language ? String(flow.condition.language).trim() : "",
     is_default: Boolean(flow.is_default),
   }));
 
@@ -139,13 +232,18 @@ export function parseProcessIr(xml, options = {}) {
   } catch {
     return emptyProcessIr();
   }
-  const exportOpts = options.processId ? { processId: options.processId } : undefined;
-  try {
-    const canonicalIr = bpmn.exportProcessIR(doc, exportOpts);
-    return adaptCanonicalProcessIr(canonicalIr, options);
-  } catch {
-    return emptyProcessIr();
+  // Export all processes first so selection rules (ambiguous-process-selection,
+  // duplicate-process-id, unknown-process, non-executable-process) match inspectBpmnXml.
+  const allIr = bpmn.exportProcessIR(doc);
+  const selection = selectProcessFromCanonicalIr(allIr, options);
+  if (!selection.ok) {
+    throw createProcessSelectionError(selection.diagnostics[0], selection.availableProcesses);
   }
+  const canonicalIr = bpmn.exportProcessIR(doc, { processId: selection.proc.id });
+  return adaptCanonicalProcessIr(canonicalIr, {
+    ...options,
+    processId: selection.proc.id,
+  });
 }
 
 /**

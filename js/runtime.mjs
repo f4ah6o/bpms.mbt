@@ -393,7 +393,7 @@ export class BpmsRuntime {
     }
 
     const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
-    const conditions = evaluateXorConditions(def.xml, immutableVariables, selectedFlows);
+    const conditions = evaluateXorConditions(def.xml, immutableVariables, selectedFlows, def.ir);
     const plan = invokeKernel({
       op: "start_instance",
       ir: def.ir,
@@ -559,7 +559,7 @@ export class BpmsRuntime {
       };
 
       const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
-      const conditions = evaluateXorConditions(def.xml, nextVariables, selectedFlows);
+      const conditions = evaluateXorConditions(def.xml, nextVariables, selectedFlows, def.ir);
       const plan = invokeKernel({
         op: "complete_work_item",
         ir: def.ir,
@@ -626,7 +626,7 @@ export class BpmsRuntime {
       const payloadHash = await hashCommandPayload(timerPayload);
       const legacyPayloadHash = hashPayload(timerPayload);
       const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
-      const conditions = evaluateXorConditions(def.xml, inst.variables ?? {}, selectedFlows);
+      const conditions = evaluateXorConditions(def.xml, inst.variables ?? {}, selectedFlows, def.ir);
       const plan = invokeKernel({
         op: "fire_timer",
         ir: def.ir,
