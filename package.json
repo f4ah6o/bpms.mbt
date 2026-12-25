@@ -27,6 +27,7 @@
     "bootstrap": "node scripts/bootstrap.mjs",
     "verify:pins": "node scripts/sync-pinned-upstreams.mjs --verify",
     "verify:consumer": "node scripts/verify-consumer-pack.mjs",
+    "verify:consumer:standalone": "node scripts/verify-consumer-standalone.mjs",
     "check:moon": "moon check --target js",
     "test:moon": "moon test --target js",
     "build:core": "node scripts/build-core.mjs",

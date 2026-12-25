@@ -64,8 +64,11 @@ jobs:
           npm run test:e2e
           npm run test:e2e:durability
 
-      - name: Verify clean-environment npm pack consumer
+      - name: Verify clean-environment npm pack consumer (2-package overrides)
         run: npm run verify:consumer
+
+      - name: Verify standalone single-tarball consumer (no overrides)
+        run: npm run verify:consumer:standalone
 
       - name: Upload built site artifact
         uses: actions/upload-artifact@v7
