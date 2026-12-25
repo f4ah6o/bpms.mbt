@@ -279,31 +279,27 @@ export class BpmsRuntime {
         availableProcesses: validation.availableProcesses,
       };
     }
+    if (typeof this.store.allocateAndPutDefinition !== "function") {
+      return {
+        ok: false,
+        error_code: "store-unsupported-atomic-deploy",
+        error_message:
+          "Store must implement allocateAndPutDefinition() for atomic definition version allocation",
+      };
+    }
+    // Compute SHA-256 strictly outside any storage transaction.
     const xmlDigest = await sha256HexUtf8(xml);
     const selectedProcessId = validation.ir.process_id;
-    const existing = await this.store.listDefinitions();
-    const sameProcess = existing.filter((d) => d.processId === selectedProcessId);
-    let versionNumber = sameProcess.length + 1;
-    let definitionVersionId = `${selectedProcessId}@v${versionNumber}-${xmlDigest.slice(0, 8)}`;
-    const taken = new Set(existing.map((d) => d.definitionVersionId));
-    while (taken.has(definitionVersionId)) {
-      versionNumber += 1;
-      definitionVersionId = `${selectedProcessId}@v${versionNumber}-${xmlDigest.slice(0, 8)}`;
-    }
-    const record = {
-      definitionVersionId,
+    const record = await this.store.allocateAndPutDefinition({
       processId: selectedProcessId,
-      name: label || validation.ir.name || selectedProcessId,
-      version: versionNumber,
-      digest: xmlDigest,
       xmlDigest,
+      name: label || validation.ir.name || selectedProcessId,
       xml,
       ir: validation.ir,
       runtimeVersion: "bpms.mbt@0.1.0",
       deployedAtMs: this.clock(),
-    };
-    await this.store.putDefinition(record);
-    return { ok: true, definition: record, warnings: validation.warnings };
+    });
+    return { ok: true, definition: structuredClone(record), warnings: validation.warnings };
   }
 
   inspectInstanceCompatibility(instance, definition) {
