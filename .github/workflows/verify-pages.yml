@@ -1,0 +1,66 @@
+name: Verify Live GitHub Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: "Expected main commit SHA in live version.json"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-live:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Playwright Chromium
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install playwright@1.52.0 >/dev/null 2>&1
+          npx playwright install --with-deps chromium
+
+      - name: Verify live GitHub Pages URL, version.json, and browser self-test
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          node -e '
+            import("playwright").then(async ({ chromium }) => {
+              const baseUrl = "https://f4ah6o.github.io/bpms.mbt/";
+              const res = await fetch(baseUrl);
+              if (res.status !== 200) throw new Error(`Expected HTTP 200, got ${res.status}`);
+              const verRes = await fetch(`${baseUrl}version.json?ts=${Date.now()}`);
+              if (verRes.status !== 200) throw new Error(`Expected version.json HTTP 200, got ${verRes.status}`);
+              const ver = await verRes.json();
+              console.log("Live version.json:", JSON.stringify(ver));
+              if (ver.commit !== process.env.EXPECTED_COMMIT) {
+                throw new Error(`Commit mismatch: live=${ver.commit} expected=${process.env.EXPECTED_COMMIT}`);
+              }
+
+              const browser = await chromium.launch({ headless: true });
+              const page = await browser.newPage();
+              const errors = [];
+              page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+              page.on("console", (m) => { if (m.type() === "error") errors.push(`console.error: ${m.text()}`); });
+
+              await page.goto(baseUrl, { waitUntil: "networkidle" });
+              await page.waitForSelector("#deployedList [data-action=\"start-instance\"]");
+              const title = await page.title();
+              console.log("Live page title:", title);
+              if (!title.includes("みどり市立図書館")) throw new Error("Unexpected page title");
+
+              await page.click("#btnSelfTest");
+              await page.waitForSelector("#selfTestReport[data-selftest-status=\"passed\"]", { timeout: 20000 });
+              const reportText = await page.locator("#selfTestReport h3").textContent();
+              console.log("Live self-test:", reportText);
+
+              if (errors.length > 0) throw new Error(`Browser errors: ${errors.join("; ")}`);
+              await browser.close();
+              console.log("Live GitHub Pages verification PASSED");
+            }).catch((err) => { console.error(err); process.exit(1); });
+          '

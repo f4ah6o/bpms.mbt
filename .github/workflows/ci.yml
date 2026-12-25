@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify target repository metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO_ID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.id);")
+          echo "Verified repository: ${{ github.repository }} (id=${REPO_ID})"
+          test "${{ github.repository }}" = "f4ah6o/bpms.mbt"
+          test "${REPO_ID}" = "1511037701"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install pinned MoonBit toolchain
+        run: |
+          node scripts/install-toolchain.mjs
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install MoonBit dependencies and verify core
+        run: |
+          moon version
+          moon update
+          npm run check:moon
+          npm run test:moon
+          npm run build:core
+
+      - name: Install npm dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Upload generated package-lock.json when bootstrapping
+        if: hashFiles('package-lock.json') == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-lockfile
+          path: package-lock.json
+          retention-days: 7
+
+      - name: Run Node.js unit, integration, migration, and integrity tests
+        run: npm run test:js
+
+      - name: Build static site
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: npm run build:site
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright real-browser E2E tests
+        run: npm run test:e2e
+
+      - name: Verify clean-environment npm pack consumer
+        run: |
+          TARBALL=$(npm pack --silent)
+          WORKDIR=$(mktemp -d)
+          cp "$TARBALL" "$WORKDIR/"
+          cd "$WORKDIR"
+          npm init -y >/dev/null 2>&1
+          npm install "./$TARBALL" >/dev/null 2>&1
+          node -e '
+            import("@f4ah6o/bpms").then(async (m) => {
+              const rt = new m.BpmsRuntime();
+              const dep = await rt.deployDefinition({ xml: m.LIBRARY_RETURN_XML });
+              if (!dep.ok) throw new Error("deploy failed");
+              const s = await rt.startInstance({ definitionVersionId: dep.definition.definitionVersionId });
+              const c = await rt.completeWorkItem({
+                instanceId: s.instance.instance_id,
+                activationId: s.instance.work_items[0].activation_id,
+                actor: "consumer-test",
+                actorRole: "library.counter",
+                input: { bookTitle: "Test Book", conditionOk: true },
+              });
+              if (!c.ok || c.instance.status !== "completed") throw new Error("workflow failed");
+              console.log("npm pack consumer verified OK");
+            });
+          '
+
+      - name: Upload built site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gh-pages-site
+          path: site/dist
+          retention-days: 7
