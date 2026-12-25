@@ -274,4 +274,157 @@ for (const [label, makeStore] of [
     const revisions = journal.map((j) => j.revision);
     assert.equal(new Set(revisions).size, revisions.length);
   });
+
+  test(`${label}: input snapshot isolation, independent SHA-256 verification, unsupported value rejection, response isolation, and concurrent duplicate submission`, async (t) => {
+    const store = await makeStore(t);
+    const runtime = new BpmsRuntime({ store, clock: () => 1_700_000_000_000 });
+    const deployed = await runtime.deployDefinition({ xml: LIBRARY_RETURN_XML });
+    assert.equal(deployed.ok, true);
+
+    // 1. Synchronous & queueMicrotask mutation immediately after startInstance
+    const startVars = { amount: 1, nested: { tag: "initial" } };
+    const startPromise = runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      commandId: "cmd-mut-sync",
+      actor: "patron-1",
+      variables: startVars,
+    });
+    startVars.amount = 999;
+    startVars.nested.tag = "mutated-sync";
+    queueMicrotask(() => {
+      startVars.amount = 888;
+      startVars.nested.tag = "mutated-microtask";
+    });
+    const startRes = await startPromise;
+    assert.equal(startRes.ok, true);
+
+    // Mutating returned response must not affect stored state
+    startRes.instance.variables.amount = -1;
+    const persistedStart = await store.getInstance("case-mut-sync");
+    assert.equal(persistedStart.variables.amount, 1);
+    assert.equal(persistedStart.variables.nested.tag, "initial");
+
+    // Independent SHA-256 recomputation over canonical payload matches stored receipt
+    const expectedStartHash = await hashCommandPayload({
+      op: "start",
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      actor: "patron-1",
+      variables: { amount: 1, nested: { tag: "initial" } },
+    });
+    const startReceipt = await store.getReceipt("case-mut-sync", "cmd-mut-sync");
+    assert.equal(startReceipt.payloadHash, expectedStartHash);
+
+    // Replay with original payload succeeds; mutated payload fails with command-id-conflict
+    const replayStart = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      commandId: "cmd-mut-sync",
+      actor: "patron-1",
+      variables: { amount: 1, nested: { tag: "initial" } },
+    });
+    assert.equal(replayStart.ok, true);
+    assert.equal(replayStart.replayed, true);
+    const conflictStart = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      commandId: "cmd-mut-sync",
+      actor: "patron-1",
+      variables: { amount: 999, nested: { tag: "mutated-sync" } },
+    });
+    assert.equal(conflictStart.ok, false);
+    assert.equal(conflictStart.error_code, "command-id-conflict");
+
+    // 2. Unsupported values rejected BEFORE any side effect
+    const circular = {};
+    circular.self = circular;
+    for (const bad of [
+      { amount: Number.NaN },
+      { amount: Number.POSITIVE_INFINITY },
+      { big: 10n },
+      { fn: () => 1 },
+      { sym: Symbol("x") },
+      { when: new Date() },
+      { map: new Map() },
+      circular,
+      [1, 2],
+      null,
+    ]) {
+      const rejected = await runtime.startInstance({
+        definitionVersionId: deployed.definition.definitionVersionId,
+        instanceId: "case-bad-input",
+        commandId: "cmd-bad-input",
+        actor: "patron-1",
+        variables: bad,
+      });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.error_code, "invalid-input");
+    }
+    assert.equal(await store.getInstance("case-bad-input"), null);
+    assert.equal(await store.getReceipt("case-bad-input", "cmd-bad-input"), null);
+
+    // 3. Deterministic barrier mutation between hashCommandPayload and persistence + retry on revision-conflict
+    const item = persistedStart.work_items.find((w) => w.status === "open");
+    assert.ok(item);
+    const completeInput = { amount: 1, bookTitle: "Original", conditionOk: true };
+    const origGetReceipt = store.getReceipt.bind(store);
+    const origCommitPlan = store.commitPlan.bind(store);
+    let injectedConflict = false;
+    store.getReceipt = async (...args) => {
+      completeInput.amount = 777;
+      completeInput.bookTitle = "MutatedBetweenHashAndPersist";
+      return origGetReceipt(...args);
+    };
+    store.commitPlan = async (planArgs) => {
+      if (!injectedConflict) {
+        injectedConflict = true;
+        return { ok: false, error_code: "revision-conflict", error_message: "Injected transient conflict" };
+      }
+      return origCommitPlan(planArgs);
+    };
+    const compRes = await runtime.completeWorkItem({
+      instanceId: "case-mut-sync",
+      activationId: item.activation_id,
+      actor: "counter-1",
+      actorRole: "library.counter",
+      input: completeInput,
+      commandId: "cmd-mut-comp",
+    });
+    store.getReceipt = origGetReceipt;
+    store.commitPlan = origCommitPlan;
+    assert.equal(compRes.ok, true);
+    assert.equal(injectedConflict, true);
+    compRes.instance.variables.bookTitle = "MutatedResponse";
+    const persistedComp = await store.getInstance("case-mut-sync");
+    assert.equal(persistedComp.variables.amount, 1);
+    assert.equal(persistedComp.variables.bookTitle, "Original");
+    assert.equal(persistedComp.variables[`branch_${item.node_id}`].amount, 1);
+
+    // 4. Concurrent duplicate submission with post-call mutation
+    const v1 = { tag: "same", count: 42 };
+    const v2 = { tag: "same", count: 42 };
+    const pA = runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-conc-dup",
+      commandId: "cmd-conc-dup",
+      actor: "patron-1",
+      variables: v1,
+    });
+    const pB = runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-conc-dup",
+      commandId: "cmd-conc-dup",
+      actor: "patron-1",
+      variables: v2,
+    });
+    v1.count = 9999;
+    v2.count = 8888;
+    const [rA, rB] = await Promise.all([pA, pB]);
+    assert.equal(rA.ok, true);
+    assert.equal(rB.ok, true);
+    assert.equal([rA.replayed, rB.replayed].filter(Boolean).length, 1);
+    const savedConc = await store.getInstance("case-conc-dup");
+    assert.equal(savedConc.variables.count, 42);
+  });
 }

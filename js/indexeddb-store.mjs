@@ -539,7 +539,7 @@ export class IndexedDbBpmsStore {
           error_message: `Command ID ${commandId} reused with different payload`,
         };
       }
-      return { ok: true, replayed: true, response: existingReceipt.response };
+      return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };
     }
 
     const current = await reqPromise(instStore.get(instanceId));
@@ -591,7 +591,7 @@ export class IndexedDbBpmsStore {
 
     await done;
     this.notify("instance-updated", { instanceId, revision: nextInstance.revision });
-    return { ok: true, replayed: false, response };
+    return { ok: true, replayed: false, response: structuredClone(response) };
   }
 
   /**
