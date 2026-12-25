@@ -27,7 +27,8 @@ const RACE_HARNESS_HTML = `<!doctype html>
   <script type="importmap">
   {
     "imports": {
-      "@f12o/bpmn": "/node_modules/@f12o/bpmn/dist/bindings/js.mjs"
+      "@f12o/bpmn": "/node_modules/@f12o/bpmn/dist/bindings/js.mjs",
+      "@f12o/bpmn/expressions": "/node_modules/@f12o/bpmn/dist/bindings/expressions.mjs"
     }
   }
   </script>
