@@ -33,6 +33,15 @@ let tickTimerId = null;
 let unsubscribeSync = null;
 let detailRenderSeq = 0;
 let librarySim = null;
+let autoDemoRunId = 0;
+let autoDemoActive = false;
+let autoDemoSeq = 0;
+
+const AUTO_DEMO_BOOKS = [
+  "森の図書館学入門（上・下）",
+  "銀河鉄道の蔵書目録（上・下）",
+  "四季の植物図鑑（上・下）",
+];
 
 const el = (id) => document.getElementById(id);
 
@@ -529,6 +538,181 @@ function initLibrarySim() {
   updateLibrarySim();
 }
 
+function setAutoDemoUi(running) {
+  autoDemoActive = running;
+  const btn = el("btnSimAutoDemo");
+  const canvas = el("librarySimCanvas");
+  if (btn) {
+    btn.textContent = running ? "■ 自動デモ停止" : "▶ 自動デモ";
+    btn.setAttribute("aria-pressed", running ? "true" : "false");
+    btn.classList.toggle("btn-danger", running);
+    btn.classList.toggle("btn-accent", !running);
+  }
+  if (canvas) {
+    canvas.dataset.simAutoDemo = running ? "true" : "false";
+  }
+}
+
+function stopAutoDemo({ silent = false } = {}) {
+  autoDemoRunId += 1;
+  if (autoDemoActive) {
+    setAutoDemoUi(false);
+    if (!silent) {
+      showStatus("自動デモを停止しました。");
+    }
+  }
+}
+
+function sleepDemo(ms, runId) {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(runId === autoDemoRunId), ms);
+  });
+}
+
+async function startAutoDemo() {
+  if (!runtime || !store) return;
+  const runId = ++autoDemoRunId;
+  setAutoDemoUi(true);
+
+  const body = el("librarySimBody");
+  const collapseBtn = el("btnSimCollapse");
+  if (body?.hidden) {
+    body.hidden = false;
+    if (collapseBtn) {
+      collapseBtn.textContent = "折りたたむ";
+      collapseBtn.setAttribute("aria-expanded", "true");
+    }
+  }
+  if (librarySim && !librarySim.isPlaying()) {
+    librarySim.start();
+    const playBtn = el("btnSimTogglePlay");
+    if (playBtn) {
+      playBtn.textContent = "一時停止";
+      playBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  try {
+    let targetDef = state.definitions.find((d) => d.processId === "library_batch_reservation");
+    if (!targetDef) {
+      const deployed = await runtime.deployDefinition({
+        xml: LIBRARY_BATCH_RESERVATION_XML,
+        label: "上下巻の一括予約",
+      });
+      if (!deployed.ok) {
+        throw new Error("自動デモ用の定義配備に失敗しました。");
+      }
+      targetDef = deployed.definition;
+      await refreshAll();
+    }
+
+    const bookTitle = AUTO_DEMO_BOOKS[autoDemoSeq % AUTO_DEMO_BOOKS.length];
+    autoDemoSeq += 1;
+
+    const started = await runtime.startInstance({
+      definitionVersionId: targetDef.definitionVersionId,
+      actor: "auto-demo-patron",
+    });
+    if (!started.ok) {
+      throw new Error(started.error_message || "案件の開始に失敗しました。");
+    }
+
+    const instanceId = started.instance.instance_id;
+    state.selectedInstanceId = instanceId;
+    showStatus(`自動デモ開始: 「${bookTitle}」（${instanceId}）の予約申込から貸出完了まで自動進行します。`);
+    await refreshAll();
+
+    const stepWait = async (ms) => {
+      const ok = await sleepDemo(ms, runId);
+      return ok;
+    };
+
+    const completeNode = async (nodeId, role, input) => {
+      const inst = await store.getInstance(instanceId);
+      const item = inst?.work_items?.find((w) => w.status === "open" && w.node_id === nodeId);
+      if (!item) return false;
+      const res = await runtime.completeWorkItem({
+        instanceId,
+        activationId: item.activation_id,
+        actor: `auto-demo-${role}`,
+        actorRole: role,
+        input,
+      });
+      if (!res.ok) {
+        throw new Error(res.error_message || `${nodeId} の完了に失敗しました。`);
+      }
+      await refreshAll();
+      return true;
+    };
+
+    if (!(await stepWait(1600))) return;
+    await completeNode("submitReservation", "patron", {
+      patronCardNo: `M-2026-${String(100 + autoDemoSeq).padStart(4, "0")}`,
+      bookTitle,
+      pickupBranch: "中央館",
+      requestNote: "自動デモ予約",
+    });
+
+    if (!(await stepWait(1700))) return;
+    await completeNode("reviewRequest", "library.counter", {
+      reviewDecision: "accept",
+      revisionReason: "確認済み（自動デモ）",
+    });
+
+    if (!(await stepWait(2000))) return;
+    await completeNode("reserveUpperVolume", "library.upper", {
+      upperVolumeReady: true,
+      upperShelfCode: "010-M-1",
+      upperNote: "上巻確保（自動デモ）",
+    });
+
+    if (!(await stepWait(1800))) return;
+    await completeNode("reserveLowerVolume", "library.lower", {
+      lowerVolumeReady: true,
+      lowerShelfCode: "010-M-2",
+      lowerNote: "下巻確保（自動デモ）",
+    });
+
+    // Wait for the PT10S notification timer to fire naturally
+    for (let i = 0; i < 30; i += 1) {
+      if (!(await stepWait(500))) return;
+      const tick = await runtime.tickDueTimers();
+      if (tick.fired.length > 0) {
+        await refreshAll();
+      } else {
+        updateLibrarySim();
+      }
+      const inst = await store.getInstance(instanceId);
+      if (inst?.work_items?.some((w) => w.status === "open" && w.node_id === "notifyReady")) {
+        break;
+      }
+    }
+
+    if (!(await stepWait(1500))) return;
+    await completeNode("notifyReady", "library.counter", {
+      noticeChannel: "マイページ表示",
+      holdShelfNo: "R-12",
+    });
+
+    if (!(await stepWait(1700))) return;
+    await completeNode("checkoutBooks", "library.counter", {
+      checkoutVerified: true,
+      loanDays: 14,
+      checkoutNote: "貸出完了（自動デモ）",
+    });
+
+    if (runId === autoDemoRunId) {
+      setAutoDemoUi(false);
+      showStatus(`自動デモを完了しました（案件 ${instanceId}）。もう一度押すと新しい案件で再生できます。`);
+    }
+  } catch (err) {
+    if (runId === autoDemoRunId) {
+      setAutoDemoUi(false);
+      showStatus(`自動デモでエラーが発生しました: ${err.message}`, { isError: true });
+    }
+  }
+}
+
 async function refreshAll() {
   if (!store) return;
   const [definitions, instances, workItems, archivedSummary] = await Promise.all([
@@ -1006,6 +1190,14 @@ function bindEvents() {
     state.selectedInstanceId = btn.dataset.selectInstance;
     renderInstances();
     updateLibrarySim();
+  });
+
+  el("btnSimAutoDemo")?.addEventListener("click", () => {
+    if (autoDemoActive) {
+      stopAutoDemo();
+    } else {
+      startAutoDemo();
+    }
   });
 
   el("btnSimTogglePlay")?.addEventListener("click", () => {
