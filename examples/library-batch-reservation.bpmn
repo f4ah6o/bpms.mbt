@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpms="urn:f4ah6o:bpms:1"
+  id="Definitions_library_batch_reservation"
+  targetNamespace="urn:f4ah6o:bpms:library">
+
+  <bpmn:process id="library_batch_reservation" name="上下巻の一括予約" isExecutable="true">
+    <bpmn:startEvent id="start" name="開始">
+      <bpmn:outgoing>f_start_submit</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:userTask id="submitReservation" name="予約申込">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="patron" formRef="library.request@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_start_submit</bpmn:incoming>
+      <bpmn:incoming>f_revise</bpmn:incoming>
+      <bpmn:outgoing>f_submit_review</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="reviewRequest" name="窓口確認">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.review@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_submit_review</bpmn:incoming>
+      <bpmn:outgoing>f_review_decision</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:exclusiveGateway id="reviewDecision" name="受付判定">
+      <bpmn:incoming>f_review_decision</bpmn:incoming>
+      <bpmn:outgoing>f_revise</bpmn:outgoing>
+      <bpmn:outgoing>f_accept</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+
+    <bpmn:parallelGateway id="forkVolumes" name="上下巻並列確保">
+      <bpmn:incoming>f_accept</bpmn:incoming>
+      <bpmn:outgoing>f_fork_upper</bpmn:outgoing>
+      <bpmn:outgoing>f_fork_lower</bpmn:outgoing>
+    </bpmn:parallelGateway>
+
+    <bpmn:userTask id="reserveUpperVolume" name="上巻の確保">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.upper" formRef="library.upper@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_fork_upper</bpmn:incoming>
+      <bpmn:outgoing>f_upper_join</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="reserveLowerVolume" name="下巻の確保">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.lower" formRef="library.lower@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_fork_lower</bpmn:incoming>
+      <bpmn:outgoing>f_lower_join</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:parallelGateway id="joinVolumes" name="両巻揃い合流">
+      <bpmn:incoming>f_upper_join</bpmn:incoming>
+      <bpmn:incoming>f_lower_join</bpmn:incoming>
+      <bpmn:outgoing>f_join_timer</bpmn:outgoing>
+    </bpmn:parallelGateway>
+
+    <bpmn:intermediateCatchEvent id="notifyDelayTimer" name="模擬通知待機(10秒)">
+      <bpmn:incoming>f_join_timer</bpmn:incoming>
+      <bpmn:outgoing>f_timer_notify</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="timerDef_notifyDelay">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT10S</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+
+    <bpmn:userTask id="notifyReady" name="用意完了案内">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.notify@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_timer_notify</bpmn:incoming>
+      <bpmn:outgoing>f_notify_checkout</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="checkoutBooks" name="窓口貸出">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.checkout@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_notify_checkout</bpmn:incoming>
+      <bpmn:outgoing>f_checkout_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="end" name="貸出完了">
+      <bpmn:incoming>f_checkout_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="f_start_submit" sourceRef="start" targetRef="submitReservation" />
+    <bpmn:sequenceFlow id="f_submit_review" sourceRef="submitReservation" targetRef="reviewRequest" />
+    <bpmn:sequenceFlow id="f_review_decision" sourceRef="reviewRequest" targetRef="reviewDecision" />
+    <bpmn:sequenceFlow id="f_revise" name="要修正" sourceRef="reviewDecision" targetRef="submitReservation">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=reviewDecision = "revise"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_accept" name="受付" sourceRef="reviewDecision" targetRef="forkVolumes">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=reviewDecision = "accept"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_fork_upper" sourceRef="forkVolumes" targetRef="reserveUpperVolume" />
+    <bpmn:sequenceFlow id="f_fork_lower" sourceRef="forkVolumes" targetRef="reserveLowerVolume" />
+    <bpmn:sequenceFlow id="f_upper_join" sourceRef="reserveUpperVolume" targetRef="joinVolumes" />
+    <bpmn:sequenceFlow id="f_lower_join" sourceRef="reserveLowerVolume" targetRef="joinVolumes" />
+    <bpmn:sequenceFlow id="f_join_timer" sourceRef="joinVolumes" targetRef="notifyDelayTimer" />
+    <bpmn:sequenceFlow id="f_timer_notify" sourceRef="notifyDelayTimer" targetRef="notifyReady" />
+    <bpmn:sequenceFlow id="f_notify_checkout" sourceRef="notifyReady" targetRef="checkoutBooks" />
+    <bpmn:sequenceFlow id="f_checkout_end" sourceRef="checkoutBooks" targetRef="end" />
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_library_batch_reservation">
+    <bpmndi:BPMNPlane id="BPMNPlane_library_batch_reservation" bpmnElement="library_batch_reservation">
+      <bpmndi:BPMNShape id="Shape_start" bpmnElement="start">
+        <dc:Bounds x="80" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="83" y="286" width="30" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_submitReservation" bpmnElement="submitReservation">
+        <dc:Bounds x="180" y="220" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_reviewRequest" bpmnElement="reviewRequest">
+        <dc:Bounds x="380" y="220" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_reviewDecision" bpmnElement="reviewDecision" isMarkerVisible="true">
+        <dc:Bounds x="580" y="235" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="575" y="294" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_forkVolumes" bpmnElement="forkVolumes">
+        <dc:Bounds x="710" y="235" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="685" y="294" width="100" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_reserveUpperVolume" bpmnElement="reserveUpperVolume">
+        <dc:Bounds x="830" y="120" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_reserveLowerVolume" bpmnElement="reserveLowerVolume">
+        <dc:Bounds x="830" y="320" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_joinVolumes" bpmnElement="joinVolumes">
+        <dc:Bounds x="1040" y="235" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1020" y="294" width="90" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_notifyDelayTimer" bpmnElement="notifyDelayTimer">
+        <dc:Bounds x="1160" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1118" y="286" width="120" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_notifyReady" bpmnElement="notifyReady">
+        <dc:Bounds x="1270" y="220" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_checkoutBooks" bpmnElement="checkoutBooks">
+        <dc:Bounds x="1470" y="220" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_end" bpmnElement="end">
+        <dc:Bounds x="1670" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1658" y="286" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="Edge_f_start_submit" bpmnElement="f_start_submit">
+        <di:waypoint x="116" y="260" />
+        <di:waypoint x="180" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_submit_review" bpmnElement="f_submit_review">
+        <di:waypoint x="310" y="260" />
+        <di:waypoint x="380" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_review_decision" bpmnElement="f_review_decision">
+        <di:waypoint x="510" y="260" />
+        <di:waypoint x="580" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_revise" bpmnElement="f_revise">
+        <di:waypoint x="605" y="235" />
+        <di:waypoint x="605" y="130" />
+        <di:waypoint x="245" y="130" />
+        <di:waypoint x="245" y="220" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="400" y="106" width="50" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_accept" bpmnElement="f_accept">
+        <di:waypoint x="630" y="260" />
+        <di:waypoint x="710" y="260" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="652" y="238" width="36" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_fork_upper" bpmnElement="f_fork_upper">
+        <di:waypoint x="735" y="235" />
+        <di:waypoint x="735" y="160" />
+        <di:waypoint x="830" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_fork_lower" bpmnElement="f_fork_lower">
+        <di:waypoint x="735" y="285" />
+        <di:waypoint x="735" y="360" />
+        <di:waypoint x="830" y="360" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_upper_join" bpmnElement="f_upper_join">
+        <di:waypoint x="970" y="160" />
+        <di:waypoint x="1065" y="160" />
+        <di:waypoint x="1065" y="235" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_lower_join" bpmnElement="f_lower_join">
+        <di:waypoint x="970" y="360" />
+        <di:waypoint x="1065" y="360" />
+        <di:waypoint x="1065" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_join_timer" bpmnElement="f_join_timer">
+        <di:waypoint x="1090" y="260" />
+        <di:waypoint x="1160" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_timer_notify" bpmnElement="f_timer_notify">
+        <di:waypoint x="1196" y="260" />
+        <di:waypoint x="1270" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_notify_checkout" bpmnElement="f_notify_checkout">
+        <di:waypoint x="1400" y="260" />
+        <di:waypoint x="1470" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_checkout_end" bpmnElement="f_checkout_end">
+        <di:waypoint x="1600" y="260" />
+        <di:waypoint x="1670" y="260" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

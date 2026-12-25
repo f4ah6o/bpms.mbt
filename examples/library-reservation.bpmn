@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpms="urn:f4ah6o:bpms:1"
+  id="Definitions_library_reservation"
+  targetNamespace="urn:f4ah6o:bpms:library">
+
+  <bpmn:process id="library_reservation" name="通常予約" isExecutable="true">
+    <bpmn:startEvent id="start" name="開始">
+      <bpmn:outgoing>f_start_accept</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:userTask id="acceptReservation" name="予約受付確認">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.standard_request@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_start_accept</bpmn:incoming>
+      <bpmn:outgoing>f_accept_overdue</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:exclusiveGateway id="overdueGateway" name="延滞確認">
+      <bpmn:incoming>f_accept_overdue</bpmn:incoming>
+      <bpmn:outgoing>f_overdue_yes</bpmn:outgoing>
+      <bpmn:outgoing>f_overdue_no</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+
+    <bpmn:endEvent id="endRejected" name="受付不可">
+      <bpmn:incoming>f_overdue_yes</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:exclusiveGateway id="stockGateway" name="在庫区分">
+      <bpmn:incoming>f_overdue_no</bpmn:incoming>
+      <bpmn:outgoing>f_stock_local</bpmn:outgoing>
+      <bpmn:outgoing>f_stock_remote</bpmn:outgoing>
+      <bpmn:outgoing>f_stock_onloan</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+
+    <bpmn:userTask id="pickFromShelf" name="書架確保">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.upper" formRef="library.fulfill@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_stock_local</bpmn:incoming>
+      <bpmn:outgoing>f_local_merge</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="transferFromBranch" name="他館取寄せ">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.lower" formRef="library.fulfill@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_stock_remote</bpmn:incoming>
+      <bpmn:outgoing>f_remote_merge</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="waitForReturn" name="返却確認">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.fulfill@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_stock_onloan</bpmn:incoming>
+      <bpmn:outgoing>f_onloan_merge</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:exclusiveGateway id="mergeFulfill" name="確保合流">
+      <bpmn:incoming>f_local_merge</bpmn:incoming>
+      <bpmn:incoming>f_remote_merge</bpmn:incoming>
+      <bpmn:incoming>f_onloan_merge</bpmn:incoming>
+      <bpmn:outgoing>f_merge_lend</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+
+    <bpmn:userTask id="lendBook" name="窓口貸出">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.checkout@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_merge_lend</bpmn:incoming>
+      <bpmn:outgoing>f_lend_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="endCompleted" name="貸出完了">
+      <bpmn:incoming>f_lend_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="f_start_accept" sourceRef="start" targetRef="acceptReservation" />
+    <bpmn:sequenceFlow id="f_accept_overdue" sourceRef="acceptReservation" targetRef="overdueGateway" />
+    <bpmn:sequenceFlow id="f_overdue_yes" name="延滞あり" sourceRef="overdueGateway" targetRef="endRejected">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=hasOverdue = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_overdue_no" name="延滞なし" sourceRef="overdueGateway" targetRef="stockGateway">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=hasOverdue = false</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_stock_local" name="自館書架" sourceRef="stockGateway" targetRef="pickFromShelf">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=stock = "local"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_stock_remote" name="他館取寄せ" sourceRef="stockGateway" targetRef="transferFromBranch">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=stock = "remote"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_stock_onloan" name="貸出中・返却待ち" sourceRef="stockGateway" targetRef="waitForReturn">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression" language="https://www.omg.org/spec/FEEL/20140401">=stock = "onLoan"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_local_merge" sourceRef="pickFromShelf" targetRef="mergeFulfill" />
+    <bpmn:sequenceFlow id="f_remote_merge" sourceRef="transferFromBranch" targetRef="mergeFulfill" />
+    <bpmn:sequenceFlow id="f_onloan_merge" sourceRef="waitForReturn" targetRef="mergeFulfill" />
+    <bpmn:sequenceFlow id="f_merge_lend" sourceRef="mergeFulfill" targetRef="lendBook" />
+    <bpmn:sequenceFlow id="f_lend_end" sourceRef="lendBook" targetRef="endCompleted" />
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_library_reservation">
+    <bpmndi:BPMNPlane id="BPMNPlane_library_reservation" bpmnElement="library_reservation">
+      <bpmndi:BPMNShape id="Shape_std_start" bpmnElement="start">
+        <dc:Bounds x="80" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="83" y="306" width="30" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_acceptReservation" bpmnElement="acceptReservation">
+        <dc:Bounds x="180" y="240" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_overdueGateway" bpmnElement="overdueGateway" isMarkerVisible="true">
+        <dc:Bounds x="390" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="385" y="314" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_endRejected" bpmnElement="endRejected">
+        <dc:Bounds x="397" y="100" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="385" y="76" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_stockGateway" bpmnElement="stockGateway" isMarkerVisible="true">
+        <dc:Bounds x="530" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="525" y="314" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_pickFromShelf" bpmnElement="pickFromShelf">
+        <dc:Bounds x="700" y="120" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_transferFromBranch" bpmnElement="transferFromBranch">
+        <dc:Bounds x="700" y="240" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_waitForReturn" bpmnElement="waitForReturn">
+        <dc:Bounds x="700" y="360" width="140" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_mergeFulfill" bpmnElement="mergeFulfill" isMarkerVisible="true">
+        <dc:Bounds x="940" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="935" y="314" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_lendBook" bpmnElement="lendBook">
+        <dc:Bounds x="1060" y="240" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_endCompleted" bpmnElement="endCompleted">
+        <dc:Bounds x="1260" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1248" y="306" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="Edge_f_start_accept" bpmnElement="f_start_accept">
+        <di:waypoint x="116" y="280" />
+        <di:waypoint x="180" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_accept_overdue" bpmnElement="f_accept_overdue">
+        <di:waypoint x="320" y="280" />
+        <di:waypoint x="390" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_overdue_yes" bpmnElement="f_overdue_yes">
+        <di:waypoint x="415" y="255" />
+        <di:waypoint x="415" y="136" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="425" y="186" width="60" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_overdue_no" bpmnElement="f_overdue_no">
+        <di:waypoint x="440" y="280" />
+        <di:waypoint x="530" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="455" y="256" width="60" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_stock_local" bpmnElement="f_stock_local">
+        <di:waypoint x="555" y="255" />
+        <di:waypoint x="555" y="160" />
+        <di:waypoint x="700" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="595" y="136" width="60" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_stock_remote" bpmnElement="f_stock_remote">
+        <di:waypoint x="580" y="280" />
+        <di:waypoint x="700" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="602" y="256" width="76" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_stock_onloan" bpmnElement="f_stock_onloan">
+        <di:waypoint x="555" y="305" />
+        <di:waypoint x="555" y="400" />
+        <di:waypoint x="700" y="400" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="575" y="408" width="110" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_local_merge" bpmnElement="f_local_merge">
+        <di:waypoint x="840" y="160" />
+        <di:waypoint x="965" y="160" />
+        <di:waypoint x="965" y="255" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_remote_merge" bpmnElement="f_remote_merge">
+        <di:waypoint x="840" y="280" />
+        <di:waypoint x="940" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_onloan_merge" bpmnElement="f_onloan_merge">
+        <di:waypoint x="840" y="400" />
+        <di:waypoint x="965" y="400" />
+        <di:waypoint x="965" y="305" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_merge_lend" bpmnElement="f_merge_lend">
+        <di:waypoint x="990" y="280" />
+        <di:waypoint x="1060" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_lend_end" bpmnElement="f_lend_end">
+        <di:waypoint x="1190" y="280" />
+        <di:waypoint x="1260" y="280" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
