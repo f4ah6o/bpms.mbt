@@ -317,6 +317,14 @@ pub fn validate_process_ir(ir : ProcessIr) -> Array[Diagnostic] {
       fix: "Add a converging <bpmn:parallelGateway> to synchronize parallel branches",
     })
   }
+  if parallel_joins > 0 && parallel_splits == 0 {
+    diagnostics.push({
+      element_id: ir.process_id,
+      code: "unpaired-parallel-join",
+      reason: "Parallel join gateway has no matching parallel split gateway",
+      fix: "Add a diverging <bpmn:parallelGateway> upstream or replace the join with an ExclusiveGateway merge",
+    })
+  }
   // Reachability BFS from the StartEvent
   if starts.length() == 1 {
     let visited : Map[String, Bool] = Map([])
@@ -421,6 +429,56 @@ fn has_any_open_work_item(items : Array[WorkItem]) -> Bool {
 }
 
 ///|
+/// Normalizes a token's parallel fork lineage stack.
+/// Preserves legacy snapshots where `frame_stack` is absent:
+///   - non-empty `frame_stack` -> used as-is
+///   - empty `frame_stack` with `frame > 0` -> `[frame]` (single-level legacy parallel)
+///   - empty `frame_stack` with `frame <= 0` -> `[]` (root / legacy frame=0)
+/// Never fabricates missing ancestor frames.
+pub fn token_lineage(tok : Token) -> Array[Int32] {
+  if !tok.frame_stack.is_empty() {
+    tok.frame_stack.copy()
+  } else if tok.frame > 0 {
+    [tok.frame]
+  } else {
+    []
+  }
+}
+
+///|
+fn lineage_top(stack : Array[Int32]) -> Int32 {
+  if stack.is_empty() {
+    0
+  } else {
+    stack[stack.length() - 1]
+  }
+}
+
+///|
+fn lineages_equal(a : Array[Int32], b : Array[Int32]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i = 0; i < a.length(); i = i + 1 {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn pop_lineage(stack : Array[Int32]) -> Array[Int32] {
+  let parent : Array[Int32] = []
+  if stack.length() > 1 {
+    for i = 0; i < stack.length() - 1; i = i + 1 {
+      parent.push(stack[i])
+    }
+  }
+  parent
+}
+
+///|
 /// Deterministically advances automatic BPMN nodes (StartEvent, ExclusiveGateway,
 /// ParallelGateway, EndEvent) and materializes waiting states (UserTask work items,
 /// IntermediateCatchEvent durable timers).
@@ -457,13 +515,15 @@ pub fn advance_marking(
       }
       if node.kind == "StartEvent" {
         let out = outgoing_flows(ir, node.id)
+        let lin = token_lineage(tok)
         tokens = remove_tokens_by_serial(tokens, [tok.serial])
         for flow in out {
           let new_tok : Token = {
             serial: next_serial,
             node_id: flow.target,
             arrived_by: flow.id,
-            frame: tok.frame,
+            frame: lineage_top(lin),
+            frame_stack: lin.copy(),
           }
           next_serial += 1
           tokens.push(new_tok)
@@ -544,12 +604,14 @@ pub fn advance_marking(
         let out = outgoing_flows(ir, node.id)
         if out.length() == 1 && out[0].condition_expr == "" {
           let flow = out[0]
+          let lin = token_lineage(tok)
           tokens = remove_tokens_by_serial(tokens, [tok.serial])
           let new_tok : Token = {
             serial: next_serial,
             node_id: flow.target,
             arrived_by: flow.id,
-            frame: tok.frame,
+            frame: lineage_top(lin),
+            frame_stack: lin,
           }
           next_serial += 1
           tokens.push(new_tok)
@@ -632,12 +694,14 @@ pub fn advance_marking(
             None
           }
           if chosen is Some(flow) {
+            let lin = token_lineage(tok)
             tokens = remove_tokens_by_serial(tokens, [tok.serial])
             let new_tok : Token = {
               serial: next_serial,
               node_id: flow.target,
               arrived_by: flow.id,
-              frame: tok.frame,
+              frame: lineage_top(lin),
+              frame_stack: lin,
             }
             next_serial += 1
             tokens.push(new_tok)
@@ -655,14 +719,15 @@ pub fn advance_marking(
         let inc = incoming_flows(ir, node.id)
         let out = outgoing_flows(ir, node.id)
         if inc.length() > 1 {
+          let target_lineage = token_lineage(tok)
           let consumed : Array[Int32] = []
           let mut all_present = true
           for flow in inc {
             let mut found : Int32? = None
             for cand in tokens {
               if cand.node_id == node.id &&
-                cand.frame == tok.frame &&
                 cand.arrived_by == flow.id &&
+                lineages_equal(token_lineage(cand), target_lineage) &&
                 !consumed.contains(cand.serial) {
                 found = Some(cand.serial)
                 break
@@ -678,12 +743,15 @@ pub fn advance_marking(
           }
           if all_present {
             tokens = remove_tokens_by_serial(tokens, consumed)
+            let parent_lineage = pop_lineage(target_lineage)
+            let parent_frame = lineage_top(parent_lineage)
             for flow in out {
               let new_tok : Token = {
                 serial: next_serial,
                 node_id: flow.target,
                 arrived_by: flow.id,
-                frame: tok.frame,
+                frame: parent_frame,
+                frame_stack: parent_lineage.copy(),
               }
               next_serial += 1
               tokens.push(new_tok)
@@ -700,14 +768,19 @@ pub fn advance_marking(
             idx += 1
           }
         } else {
+          let next_lineage = token_lineage(tok)
+          if out.length() > 1 {
+            next_lineage.push(tok.serial)
+          }
+          let next_frame = lineage_top(next_lineage)
           tokens = remove_tokens_by_serial(tokens, [tok.serial])
-          let split_frame = if out.length() > 1 { tok.serial } else { tok.frame }
           for flow in out {
             let new_tok : Token = {
               serial: next_serial,
               node_id: flow.target,
               arrived_by: flow.id,
-              frame: split_frame,
+              frame: next_frame,
+              frame_stack: next_lineage.copy(),
             }
             next_serial += 1
             tokens.push(new_tok)
@@ -747,6 +820,22 @@ pub fn advance_marking(
     } else {
       break
     }
+  }
+
+  if !halted &&
+    !tokens.is_empty() &&
+    !has_any_open_work_item(work_items) &&
+    !has_any_pending_timer(timers) {
+    let stuck = tokens[0]
+    diagnostics.push({
+      element_id: stuck.node_id,
+      code: "parallel-join-deadlock",
+      reason: "Parallel join at " +
+        stuck.node_id +
+        " cannot synchronize: remaining tokens have mismatched fork lineage or missing incoming branches",
+      fix: "Ensure parallel split and join gateways are properly nested and every branch reaches its matching join",
+    })
+    halted = true
   }
 
   let next_status = if halted {

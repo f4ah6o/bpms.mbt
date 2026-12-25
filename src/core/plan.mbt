@@ -112,7 +112,9 @@ pub fn plan_start_instance(
     ..base,
     status: "running",
     next_serial: 2,
-    tokens: [{ serial: 1, node_id: start_id, arrived_by: "", frame: 0 }],
+    tokens: [
+      { serial: 1, node_id: start_id, arrived_by: "", frame: 0, frame_stack: [] },
+    ],
   }
   let start_transition : TransitionRecord = {
     token_serial: 1,
@@ -365,12 +367,15 @@ pub fn plan_complete_work_item(
       action: "complete-work-item",
     },
   ]
+  let tok_lin = token_lineage(tok)
+  let tok_frame = if tok_lin.is_empty() { 0 } else { tok_lin[tok_lin.length() - 1] }
   for flow in out {
     let new_tok : Token = {
       serial: next_serial,
       node_id: flow.target,
       arrived_by: flow.id,
-      frame: tok.frame,
+      frame: tok_frame,
+      frame_stack: tok_lin.copy(),
     }
     next_serial += 1
     remaining_tokens.push(new_tok)
@@ -538,12 +543,15 @@ pub fn plan_fire_timer(
       action: "fire-timer",
     },
   ]
+  let tok_lin = token_lineage(tok)
+  let tok_frame = if tok_lin.is_empty() { 0 } else { tok_lin[tok_lin.length() - 1] }
   for flow in out {
     let new_tok : Token = {
       serial: next_serial,
       node_id: flow.target,
       arrived_by: flow.id,
-      frame: tok.frame,
+      frame: tok_frame,
+      frame_stack: tok_lin.copy(),
     }
     next_serial += 1
     remaining_tokens.push(new_tok)
