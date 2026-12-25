@@ -51,6 +51,7 @@ pub(all) struct Token {
   node_id : String
   arrived_by : String
   frame : Int32
+  frame_stack : Array[Int32]
 }
 
 ///|

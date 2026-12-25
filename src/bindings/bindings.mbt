@@ -103,11 +103,21 @@ fn decode_snapshot(j : Json) -> @bpms.InstanceSnapshot {
   let tokens : Array[@bpms.Token] = []
   for item in json_arr(o, "tokens") {
     let t = json_obj(item)
+    let frame = json_i32(t, "frame")
+    let raw_stack = json_arr(t, "frame_stack")
+    let frame_stack : Array[Int32] = []
+    for f in raw_stack {
+      match f {
+        Number(n, ..) => frame_stack.push(n.to_int())
+        _ => ()
+      }
+    }
     tokens.push({
       serial: json_i32(t, "serial"),
       node_id: json_str(t, "node_id"),
       arrived_by: json_str(t, "arrived_by"),
-      frame: json_i32(t, "frame"),
+      frame,
+      frame_stack,
     })
   }
   let work_items : Array[@bpms.WorkItem] = []

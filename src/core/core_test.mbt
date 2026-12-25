@@ -433,8 +433,8 @@ test "parallel gateway split isolates activation frames so concurrent tokens nev
     ..s0.snapshot,
     work_items: [],
     tokens: [
-      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101 },
-      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202 },
+      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101, frame_stack: [101] },
+      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202, frame_stack: [202] },
     ],
     next_serial: 12,
   }
@@ -445,9 +445,9 @@ test "parallel gateway split isolates activation frames so concurrent tokens nev
   let matched_snap : InstanceSnapshot = {
     ..after_cross,
     tokens: [
-      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101 },
-      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202 },
-      { serial: 12, node_id: "join", arrived_by: "f_jb", frame: 101 },
+      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101, frame_stack: [101] },
+      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202, frame_stack: [202] },
+      { serial: 12, node_id: "join", arrived_by: "f_jb", frame: 101, frame_stack: [101] },
     ],
     next_serial: 13,
   }
@@ -548,6 +548,9 @@ test "nested parallel AND-join completes across all 6 completion orders of (A, B
     inspect(s0.ok, content="true")
     let mut cur = s0.snapshot
     let mut rev : Int32 = 1
+    let mut inner_join_fires : Int32 = 0
+    let mut outer_join_fires : Int32 = 0
+    let mut end_fires : Int32 = 0
     for step = 0; step < order.length(); step = step + 1 {
       let node_id = order[step]
       let act = find_open_activation(cur, node_id)
@@ -564,10 +567,251 @@ test "nested parallel AND-join completes across all 6 completion orders of (A, B
         2000.0 + step.to_double() * 100.0,
       )
       inspect(p.ok, content="true")
+      for tr in p.transitions {
+        if tr.action == "parallel-join" && tr.from_node == "inner_join" {
+          inner_join_fires += 1
+        }
+        if tr.action == "parallel-join" && tr.from_node == "outer_join" {
+          outer_join_fires += 1
+        }
+        if tr.action == "end" {
+          end_fires += 1
+        }
+      }
+      // Double completion of same activation must be rejected
+      let dup = plan_complete_work_item(
+        ir,
+        p.snapshot,
+        p.next_revision,
+        act,
+        "c-dup-" + step.to_string(),
+        "staff",
+        "staff",
+        [],
+        2050.0 + step.to_double() * 100.0,
+      )
+      inspect(dup.ok, content="false")
+      inspect(dup.error_code, content="stale-activation")
       cur = p.snapshot
       rev = p.next_revision
     }
+    inspect(inner_join_fires, content="1")
+    inspect(outer_join_fires, content="1")
+    inspect(end_fires, content="1")
     inspect(cur.status, content="completed")
     inspect(cur.tokens.length(), content="0")
   }
+}
+
+///|
+test "3-level nested parallel, sibling nests, loop re-entry, and timer-in-branch preserve frame_stack lineage" {
+  // 1. 3-level nesting: outer -> (A, mid -> (B, deep -> (C, D) -> j_deep) -> j_mid) -> j_outer -> End
+  let ir3 : ProcessIr = {
+    process_id: "nested_3level",
+    name: "3-Level Nested Parallel",
+    is_executable: true,
+    nodes: [
+      { id: "start", kind: "StartEvent", name: "S", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f1", kind: "ParallelGateway", name: "F1", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "tA", kind: "UserTask", name: "A", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f2", kind: "ParallelGateway", name: "F2", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "tB", kind: "UserTask", name: "B", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f3", kind: "ParallelGateway", name: "F3", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "tC", kind: "UserTask", name: "C", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "tD", kind: "UserTask", name: "D", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j3", kind: "ParallelGateway", name: "J3", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j2", kind: "ParallelGateway", name: "J2", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j1", kind: "ParallelGateway", name: "J1", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "end", kind: "EndEvent", name: "E", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+    ],
+    flows: [
+      { id: "e0", source: "start", target: "f1", condition_expr: "", is_default: false },
+      { id: "e1a", source: "f1", target: "tA", condition_expr: "", is_default: false },
+      { id: "e1f2", source: "f1", target: "f2", condition_expr: "", is_default: false },
+      { id: "e2b", source: "f2", target: "tB", condition_expr: "", is_default: false },
+      { id: "e2f3", source: "f2", target: "f3", condition_expr: "", is_default: false },
+      { id: "e3c", source: "f3", target: "tC", condition_expr: "", is_default: false },
+      { id: "e3d", source: "f3", target: "tD", condition_expr: "", is_default: false },
+      { id: "ecj3", source: "tC", target: "j3", condition_expr: "", is_default: false },
+      { id: "edj3", source: "tD", target: "j3", condition_expr: "", is_default: false },
+      { id: "ebj2", source: "tB", target: "j2", condition_expr: "", is_default: false },
+      { id: "ej3j2", source: "j3", target: "j2", condition_expr: "", is_default: false },
+      { id: "eaj1", source: "tA", target: "j1", condition_expr: "", is_default: false },
+      { id: "ej2j1", source: "j2", target: "j1", condition_expr: "", is_default: false },
+      { id: "ej1e", source: "j1", target: "end", condition_expr: "", is_default: false },
+    ],
+  }
+  inspect(validate_process_ir(ir3).length(), content="0")
+  let p0 = plan_start_instance(ir3, "nest3", "def-v1", "c0", "staff", [], 1000.0)
+  inspect(p0.ok, content="true")
+  let mut s = p0.snapshot
+  for node_id in ["tD", "tA", "tC", "tB"] {
+    let act = find_open_activation(s, node_id)
+    let p = plan_complete_work_item(ir3, s, s.revision, act, "c-" + node_id, "staff", "staff", [], 2000.0)
+    inspect(p.ok, content="true")
+    s = p.snapshot
+  }
+  inspect(s.status, content="completed")
+  inspect(s.tokens.length(), content="0")
+
+  // 2. Sibling nests with timer in branch + loop re-entry via XOR
+  let ir_sib : ProcessIr = {
+    process_id: "sibling_nest_loop",
+    name: "Sibling Nests + Timer + Loop",
+    is_executable: true,
+    nodes: [
+      { id: "start", kind: "StartEvent", name: "S", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "merge_loop", kind: "ExclusiveGateway", name: "LoopMerge", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f_out", kind: "ParallelGateway", name: "FOut", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f_in1", kind: "ParallelGateway", name: "FIn1", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "f_in2", kind: "ParallelGateway", name: "FIn2", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "t1a", kind: "UserTask", name: "1A", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "tm1b", kind: "IntermediateCatchEvent", name: "1B_Timer", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 5000.0 },
+      { id: "t2a", kind: "UserTask", name: "2A", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "t2b", kind: "UserTask", name: "2B", candidate_role: "staff", form_ref: "f", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j_in1", kind: "ParallelGateway", name: "JIn1", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j_in2", kind: "ParallelGateway", name: "JIn2", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "j_out", kind: "ParallelGateway", name: "JOut", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "xor_done", kind: "ExclusiveGateway", name: "Retry?", candidate_role: "", form_ref: "", default_flow: "f_finish", timer_duration_ms: 0.0 },
+      { id: "end", kind: "EndEvent", name: "E", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+    ],
+    flows: [
+      { id: "fs", source: "start", target: "merge_loop", condition_expr: "", is_default: false },
+      { id: "fm", source: "merge_loop", target: "f_out", condition_expr: "", is_default: false },
+      { id: "fo1", source: "f_out", target: "f_in1", condition_expr: "", is_default: false },
+      { id: "fo2", source: "f_out", target: "f_in2", condition_expr: "", is_default: false },
+      { id: "fi1a", source: "f_in1", target: "t1a", condition_expr: "", is_default: false },
+      { id: "fi1b", source: "f_in1", target: "tm1b", condition_expr: "", is_default: false },
+      { id: "fi2a", source: "f_in2", target: "t2a", condition_expr: "", is_default: false },
+      { id: "fi2b", source: "f_in2", target: "t2b", condition_expr: "", is_default: false },
+      { id: "fj1a", source: "t1a", target: "j_in1", condition_expr: "", is_default: false },
+      { id: "fj1b", source: "tm1b", target: "j_in1", condition_expr: "", is_default: false },
+      { id: "fj2a", source: "t2a", target: "j_in2", condition_expr: "", is_default: false },
+      { id: "fj2b", source: "t2b", target: "j_in2", condition_expr: "", is_default: false },
+      { id: "fjo1", source: "j_in1", target: "j_out", condition_expr: "", is_default: false },
+      { id: "fjo2", source: "j_in2", target: "j_out", condition_expr: "", is_default: false },
+      { id: "fjx", source: "j_out", target: "xor_done", condition_expr: "", is_default: false },
+      { id: "f_retry", source: "xor_done", target: "merge_loop", condition_expr: "=retry = true", is_default: false },
+      { id: "f_finish", source: "xor_done", target: "end", condition_expr: "", is_default: true },
+    ],
+  }
+  inspect(validate_process_ir(ir_sib).length(), content="0")
+  let ps0 = plan_start_instance(ir_sib, "sib-1", "def-v1", "c0", "staff", [], 1000.0)
+  inspect(ps0.ok, content="true")
+  let mut cur = ps0.snapshot
+  // Pass 1: retry = true -> loops back into f_out with fresh fork generation IDs
+  let retry_conds : Array[ConditionResult] = [{ flow_id: "f_retry", ok: true, matched: true, error: "" }]
+  let p1 = plan_complete_work_item(ir_sib, cur, cur.revision, find_open_activation(cur, "t2b"), "c1", "staff", "staff", retry_conds, 2000.0)
+  inspect(p1.ok, content="true")
+  cur = p1.snapshot
+  let p2 = plan_complete_work_item(ir_sib, cur, cur.revision, find_open_activation(cur, "t1a"), "c2", "staff", "staff", retry_conds, 3000.0)
+  inspect(p2.ok, content="true")
+  cur = p2.snapshot
+  let p3 = plan_complete_work_item(ir_sib, cur, cur.revision, find_open_activation(cur, "t2a"), "c3", "staff", "staff", retry_conds, 4000.0)
+  inspect(p3.ok, content="true")
+  cur = p3.snapshot
+  let tmr1 = cur.timers[0].timer_id
+  let p4 = plan_fire_timer(ir_sib, cur, cur.revision, tmr1, "c4", retry_conds, 6000.0)
+  inspect(p4.ok, content="true")
+  cur = p4.snapshot
+  inspect(cur.status, content="waiting")
+  // Pass 2: retry = false -> finishes cleanly with 0 orphan tokens
+  let done_conds : Array[ConditionResult] = [{ flow_id: "f_retry", ok: true, matched: false, error: "" }]
+  let tmr2 = cur.timers[1].timer_id
+  let q1 = plan_fire_timer(ir_sib, cur, cur.revision, tmr2, "c5", done_conds, 11000.0)
+  inspect(q1.ok, content="true")
+  cur = q1.snapshot
+  for nid in ["t1a", "t2a", "t2b"] {
+    let q = plan_complete_work_item(ir_sib, cur, cur.revision, find_open_activation(cur, nid), "c2-" + nid, "staff", "staff", done_conds, 12000.0)
+    inspect(q.ok, content="true")
+    cur = q.snapshot
+  }
+  inspect(cur.status, content="completed")
+  inspect(cur.tokens.length(), content="0")
+}
+
+///|
+test "legacy snapshots (frame=0, single-level frame without frame_stack) continue cleanly without fabricating missing parent" {
+  let ir = library_batch_reservation_ir()
+  // Legacy single-level parallel snapshot: frame=5, frame_stack=[]
+  let legacy_single : InstanceSnapshot = {
+    instance_id: "legacy-1",
+    definition_version_id: "def-v1",
+    process_id: "library_batch_reservation",
+    revision: 5,
+    status: "waiting",
+    next_serial: 10,
+    tokens: [
+      { serial: 6, node_id: "joinVolumes", arrived_by: "f_upper_join", frame: 5, frame_stack: [] },
+      { serial: 7, node_id: "joinVolumes", arrived_by: "f_lower_join", frame: 5, frame_stack: [] },
+    ],
+    work_items: [],
+    timers: [],
+    diagnostics: [],
+    created_at_ms: 1000.0,
+    updated_at_ms: 2000.0,
+  }
+  let (after_single, trs_single) = advance_marking(ir, legacy_single, [], 3000.0)
+  inspect(trs_single.length() > 0, content="true")
+  inspect(after_single.timers.length(), content="1")
+  inspect(after_single.tokens.length(), content="1")
+  inspect(after_single.tokens[0].frame, content="0")
+  inspect(after_single.tokens[0].frame_stack.length(), content="0")
+
+  // Legacy frame=0 snapshot (pre-frame era)
+  let legacy_zero : InstanceSnapshot = {
+    ..legacy_single,
+    tokens: [
+      { serial: 6, node_id: "joinVolumes", arrived_by: "f_upper_join", frame: 0, frame_stack: [] },
+      { serial: 7, node_id: "joinVolumes", arrived_by: "f_lower_join", frame: 0, frame_stack: [] },
+    ],
+  }
+  let (after_zero, _) = advance_marking(ir, legacy_zero, [], 3000.0)
+  inspect(after_zero.timers.length(), content="1")
+
+  // Unrecoverable legacy nested snapshot (parent lost before P1-A fix): must NOT fabricate parent frame
+  let ir_nested = nested_parallel_ir()
+  let unrecoverable : InstanceSnapshot = {
+    instance_id: "legacy-lost-parent",
+    definition_version_id: "def-v1",
+    process_id: "nested_parallel",
+    revision: 4,
+    status: "running",
+    next_serial: 10,
+    tokens: [
+      { serial: 6, node_id: "outer_join", arrived_by: "f_ao", frame: 2, frame_stack: [] },
+      { serial: 9, node_id: "outer_join", arrived_by: "f_io", frame: 4, frame_stack: [] },
+    ],
+    work_items: [],
+    timers: [],
+    diagnostics: [],
+    created_at_ms: 1000.0,
+    updated_at_ms: 2000.0,
+  }
+  let (after_unrec, trs_unrec) = advance_marking(ir_nested, unrecoverable, [], 3000.0)
+  inspect(trs_unrec.length(), content="0")
+  inspect(after_unrec.status, content="halted")
+  inspect(after_unrec.diagnostics[0].code, content="parallel-join-deadlock")
+}
+
+///|
+test "unpaired parallel join reports clear validation diagnostic" {
+  let bad_ir : ProcessIr = {
+    process_id: "unpaired_join",
+    name: "Unpaired Join",
+    is_executable: true,
+    nodes: [
+      { id: "start", kind: "StartEvent", name: "S", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "join", kind: "ParallelGateway", name: "J", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "end", kind: "EndEvent", name: "E", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+    ],
+    flows: [
+      { id: "f1", source: "start", target: "join", condition_expr: "", is_default: false },
+      { id: "f2", source: "start", target: "join", condition_expr: "", is_default: false },
+      { id: "f3", source: "join", target: "end", condition_expr: "", is_default: false },
+    ],
+  }
+  let diags = validate_process_ir(bad_ir)
+  inspect(diags.length() > 0, content="true")
+  inspect(diags[0].code, content="unpaired-parallel-join")
 }
