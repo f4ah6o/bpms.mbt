@@ -92,7 +92,11 @@ test("canonical Process IR supports custom namespace prefixes and multi-process 
   const defaultExecutable = parseProcessIr(xml);
   assert.equal(defaultExecutable.process_id, "Proc_B");
 
-  const selectedA = parseProcessIr(xml, { processId: "Proc_A" });
+  assert.throws(
+    () => parseProcessIr(xml, { processId: "Proc_A" }),
+    (err) => err?.code === "non-executable-process",
+  );
+  const selectedA = parseProcessIr(xml, { processId: "Proc_A", allowNonExecutable: true });
   assert.equal(selectedA.process_id, "Proc_A");
   assert.deepEqual(
     selectedA.nodes.map((n) => n.id),
