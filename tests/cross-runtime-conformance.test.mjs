@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
+import * as bpmnJs from "@f12o/bpmn";
+import { loadBpmn } from "@f12o/bpmn/wasm";
 import {
   BpmsRuntime,
   MemoryBpmsStore,
@@ -217,4 +221,49 @@ test("performance benchmark: 50 full end-to-end library return cycles complete w
   const batchInspected = inspectBpmnXml(LIBRARY_BATCH_RESERVATION_XML);
   assert.equal(batchInspected.ok, true);
   assert.equal(batchInspected.ir.ir_version, "bpmn.mbt/process-ir@1");
+});
+
+const MULTI_PROCESS_DIFF_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:bpms="https://f4ah6o.github.io/bpms/ns"
+             id="Defs_DiffMulti">
+  <process id="proc_alpha" name="Alpha Process" isExecutable="true">
+    <startEvent id="s1"/>
+    <userTask id="t1" name="Task Alpha">
+      <extensionElements><bpms:work candidateRole="staff" formRef="library.return@1"/></extensionElements>
+    </userTask>
+    <endEvent id="e1"/>
+    <sequenceFlow id="f1" sourceRef="s1" targetRef="t1"/>
+    <sequenceFlow id="f2" sourceRef="t1" targetRef="e1"/>
+  </process>
+  <process id="proc_beta" name="Beta Process" isExecutable="true">
+    <startEvent id="s2"/>
+    <userTask id="t2" name="Task Beta">
+      <extensionElements><bpms:work candidateRole="patron" formRef="library.return@1"/></extensionElements>
+    </userTask>
+    <endEvent id="e2"/>
+    <sequenceFlow id="f3" sourceRef="s2" targetRef="t2"/>
+    <sequenceFlow id="f4" sourceRef="t2" targetRef="e2"/>
+  </process>
+</definitions>`;
+
+test("cross-backend differential: @f12o/bpmn JS vs Wasm-GC exportProcessIR produces identical canonical IR", async () => {
+  const wasmPath = fileURLToPath(import.meta.resolve("@f12o/bpmn/core.wasm"));
+  const wasmBytes = readFileSync(wasmPath);
+  const bpmnWasm = await loadBpmn(wasmBytes);
+
+  const cases = [
+    { name: "library_batch_reservation", xml: LIBRARY_BATCH_RESERVATION_XML, opts: undefined },
+    { name: "library_return", xml: LIBRARY_RETURN_XML, opts: undefined },
+    { name: "cross_runtime_approval", xml: CROSS_REPO_FIXTURE_XML, opts: undefined },
+    { name: "multi_process_all", xml: MULTI_PROCESS_DIFF_XML, opts: undefined },
+    { name: "multi_process_alpha", xml: MULTI_PROCESS_DIFF_XML, opts: { processId: "proc_alpha" } },
+    { name: "multi_process_beta", xml: MULTI_PROCESS_DIFF_XML, opts: { processId: "proc_beta" } },
+  ];
+
+  for (const tc of cases) {
+    const jsIr = bpmnJs.exportProcessIR(bpmnJs.parse(tc.xml), tc.opts);
+    const wasmIr = bpmnWasm.exportProcessIR(bpmnWasm.parse(tc.xml), tc.opts);
+    assert.deepEqual(wasmIr, jsIr, `JS vs Wasm-GC Process IR diverged for case '${tc.name}'`);
+  }
 });

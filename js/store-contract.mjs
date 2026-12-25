@@ -752,6 +752,7 @@ export class MemoryBpmsStore {
     this.journal = new Map();
     this.meta = new Map();
     this.archivedLegacy = new Map();
+    this.onBeforeCommit = null;
   }
 
   async open() {
@@ -971,6 +972,10 @@ export class MemoryBpmsStore {
         error_code: "revision-conflict",
         error_message: `Revision mismatch: expected ${expectedRevision}, actual ${actualRev}`,
       };
+    }
+
+    if (typeof this.onBeforeCommit === "function") {
+      this.onBeforeCommit({ instanceId, commandId, expectedRevision, nextInstance });
     }
 
     this.instances.set(instanceId, structuredClone(nextInstance));

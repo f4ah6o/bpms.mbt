@@ -427,4 +427,197 @@ for (const [label, makeStore] of [
     const savedConc = await store.getInstance("case-conc-dup");
     assert.equal(savedConc.variables.count, 42);
   });
+
+  test(`${label}: fault injection before commit (atomic rollback) and after commit/before response (idempotent replay)`, async (t) => {
+    const store = await makeStore(t);
+    let now = 1_800_000_000_000;
+    const runtime = new BpmsRuntime({ store, clock: () => now });
+    const deployed = await runtime.deployDefinition({ xml: LIBRARY_BATCH_RESERVATION_XML });
+    assert.equal(deployed.ok, true);
+
+    // 1. Fault BEFORE commit on startInstance: abort tx / throw before commit completes
+    let beforeAbortFired = false;
+    store.onBeforeCommit = (txOrCtx) => {
+      if (!beforeAbortFired) {
+        beforeAbortFired = true;
+        if (txOrCtx && typeof txOrCtx.abort === "function") {
+          txOrCtx.abort();
+        } else {
+          throw new Error("Simulated pre-commit storage failure");
+        }
+      }
+    };
+    await assert.rejects(
+      () =>
+        runtime.startInstance({
+          definitionVersionId: deployed.definition.definitionVersionId,
+          instanceId: "case-fault-1",
+          commandId: "cmd-fault-start",
+          actor: "patron-1",
+          variables: { requestRef: "REQ-01" },
+        }),
+    );
+    store.onBeforeCommit = null;
+    assert.equal(beforeAbortFired, true);
+    // Complete atomic rollback: zero leaked instance, work items, timers, journal, or receipt
+    assert.equal(await store.getInstance("case-fault-1"), null);
+    assert.equal(await store.getReceipt("case-fault-1", "cmd-fault-start"), null);
+    assert.deepEqual(await store.getJournal("case-fault-1"), []);
+    assert.deepEqual(await store.listWorkItems(), []);
+    assert.deepEqual(await store.listPendingTimers(), []);
+
+    // Resending the exact same commandId succeeds cleanly as a fresh commit
+    const startOk = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-fault-1",
+      commandId: "cmd-fault-start",
+      actor: "patron-1",
+      variables: { requestRef: "REQ-01" },
+    });
+    assert.equal(startOk.ok, true);
+    assert.equal(startOk.replayed, false);
+    assert.equal(startOk.instance.revision, 1);
+
+    // Advance to parallel branches (submit -> accept review -> upper done -> lower ready to trigger join + timer)
+    const submitItem = startOk.instance.work_items.find((w) => w.status === "open");
+    const afterSubmit = await runtime.completeWorkItem({
+      instanceId: "case-fault-1",
+      activationId: submitItem.activation_id,
+      actor: "patron-1",
+      actorRole: "patron",
+      input: { patronCardNo: "M-1", bookTitle: "Fault Test", pickupBranch: "中央館" },
+      commandId: "cmd-fault-submit",
+    });
+    assert.equal(afterSubmit.ok, true);
+    const reviewItem = afterSubmit.instance.work_items.find((w) => w.status === "open");
+    const afterReview = await runtime.completeWorkItem({
+      instanceId: "case-fault-1",
+      activationId: reviewItem.activation_id,
+      actor: "counter-1",
+      actorRole: "library.counter",
+      input: { reviewDecision: "accept", revisionReason: "" },
+      commandId: "cmd-fault-review",
+    });
+    assert.equal(afterReview.ok, true);
+    const upperItem = afterReview.instance.work_items.find(
+      (w) => w.status === "open" && w.node_id === "reserveUpperVolume",
+    );
+    const lowerItem = afterReview.instance.work_items.find(
+      (w) => w.status === "open" && w.node_id === "reserveLowerVolume",
+    );
+    const afterUpper = await runtime.completeWorkItem({
+      instanceId: "case-fault-1",
+      activationId: upperItem.activation_id,
+      actor: "upper-1",
+      actorRole: "library.upper",
+      input: { upperVolumeReady: true, upperShelfCode: "U1", upperNote: "" },
+      commandId: "cmd-fault-upper",
+    });
+    assert.equal(afterUpper.ok, true);
+    const revBeforeJoin = afterUpper.instance.revision;
+
+    // 2. Fault BEFORE commit on parallel join completion (would create timer)
+    let joinAbortFired = false;
+    store.onBeforeCommit = (txOrCtx) => {
+      if (!joinAbortFired) {
+        joinAbortFired = true;
+        if (txOrCtx && typeof txOrCtx.abort === "function") {
+          txOrCtx.abort();
+        } else {
+          throw new Error("Simulated pre-commit failure on parallel join");
+        }
+      }
+    };
+    await assert.rejects(
+      () =>
+        runtime.completeWorkItem({
+          instanceId: "case-fault-1",
+          activationId: lowerItem.activation_id,
+          actor: "lower-1",
+          actorRole: "library.lower",
+          input: { lowerVolumeReady: true, lowerShelfCode: "L1", lowerNote: "" },
+          commandId: "cmd-fault-lower",
+        }),
+    );
+    store.onBeforeCommit = null;
+    assert.equal(joinAbortFired, true);
+    // No orphan timer, revision unchanged, lowerItem still open
+    const afterAbortInst = await store.getInstance("case-fault-1");
+    assert.equal(afterAbortInst.revision, revBeforeJoin);
+    assert.equal((await store.listPendingTimers()).length, 0);
+    assert.equal(await store.getReceipt("case-fault-1", "cmd-fault-lower"), null);
+
+    // 3. Fault AFTER commit completes / BEFORE response reaches caller
+    const origCommitPlan = store.commitPlan.bind(store);
+    let postCommitCrashFired = false;
+    store.commitPlan = async (args) => {
+      const committed = await origCommitPlan(args);
+      if (!postCommitCrashFired) {
+        postCommitCrashFired = true;
+        throw new Error("Simulated crash after commit before response");
+      }
+      return committed;
+    };
+    await assert.rejects(
+      () =>
+        runtime.completeWorkItem({
+          instanceId: "case-fault-1",
+          activationId: lowerItem.activation_id,
+          actor: "lower-1",
+          actorRole: "library.lower",
+          input: { lowerVolumeReady: true, lowerShelfCode: "L1", lowerNote: "" },
+          commandId: "cmd-fault-lower",
+        }),
+      /Simulated crash after commit before response/,
+    );
+    store.commitPlan = origCommitPlan;
+    assert.equal(postCommitCrashFired, true);
+
+    // Commit actually persisted in storage with 1 timer and revision = revBeforeJoin + 1
+    const afterCrashInst = await store.getInstance("case-fault-1");
+    assert.equal(afterCrashInst.revision, revBeforeJoin + 1);
+    assert.equal((await store.listPendingTimers()).length, 1);
+
+    // Caller resends the exact same commandId -> replays cleanly with zero double transition / zero orphan timer
+    const replayedLower = await runtime.completeWorkItem({
+      instanceId: "case-fault-1",
+      activationId: lowerItem.activation_id,
+      actor: "lower-1",
+      actorRole: "library.lower",
+      input: { lowerVolumeReady: true, lowerShelfCode: "L1", lowerNote: "" },
+      commandId: "cmd-fault-lower",
+    });
+    assert.equal(replayedLower.ok, true);
+    assert.equal(replayedLower.replayed, true);
+    assert.equal(replayedLower.instance.revision, revBeforeJoin + 1);
+    assert.equal((await store.listPendingTimers()).length, 1);
+
+    // 4. Fault AFTER commit on timer fire -> next tick does NOT double-fire
+    const timer = (await store.listPendingTimers())[0];
+    now = timer.due_at_ms + 500;
+    let timerCrashFired = false;
+    store.commitPlan = async (args) => {
+      const committed = await origCommitPlan(args);
+      if (!timerCrashFired) {
+        timerCrashFired = true;
+        throw new Error("Simulated crash after timer commit");
+      }
+      return committed;
+    };
+    await assert.rejects(() => runtime.tickDueTimers(), /Simulated crash after timer commit/);
+    store.commitPlan = origCommitPlan;
+    assert.equal(timerCrashFired, true);
+
+    // Subsequent tick sees timer already fired -> 0 fires, 0 pending timers, strictly contiguous journal revisions
+    const retryTick = await runtime.tickDueTimers();
+    assert.equal(retryTick.fired.length, 0);
+    assert.equal((await store.listPendingTimers()).length, 0);
+    const journal = await store.getJournal("case-fault-1");
+    const revisions = journal.map((j) => j.revision);
+    assert.deepEqual(
+      revisions,
+      Array.from({ length: revisions.length }, (_, idx) => idx + 1),
+      `Expected contiguous journal revisions 1..${revisions.length}, got ${JSON.stringify(revisions)}`,
+    );
+  });
 }

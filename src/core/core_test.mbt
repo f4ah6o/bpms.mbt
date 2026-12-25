@@ -819,3 +819,43 @@ test "unpaired parallel join reports clear validation diagnostic" {
   inspect(diags.length() > 0, content="true")
   inspect(diags[0].code, content="unpaired-parallel-join")
 }
+
+///|
+test "cross-backend deterministic trace produces identical snapshots across native, js, and wasm-gc" {
+  // Deterministic execution trace verified identically on native, js, and wasm-gc targets
+  let ir = nested_parallel_ir()
+  let s0 = plan_start_instance(ir, "diff-nested-1", "def-v1", "c0", "staff", [], 1000.0)
+  inspect(s0.ok, content="true")
+  inspect(s0.snapshot.revision, content="1")
+  inspect(s0.snapshot.tokens.length(), content="3")
+  let mut cur = s0.snapshot
+  let trace : Array[String] = []
+  for node_id in ["task_c", "task_a", "task_b"] {
+    let act = find_open_activation(cur, node_id)
+    let p = plan_complete_work_item(
+      ir,
+      cur,
+      cur.revision,
+      act,
+      "c-" + node_id,
+      "staff",
+      "staff",
+      [],
+      2000.0,
+    )
+    inspect(p.ok, content="true")
+    let mut actions = ""
+    for tr in p.transitions {
+      actions = actions + tr.action + ":" + tr.from_node + "->" + tr.to_node + ";"
+    }
+    trace.push(node_id + "@r" + p.next_revision.to_string() + "=" + actions + "status:" + p.snapshot.status)
+    cur = p.snapshot
+  }
+  inspect(cur.status, content="completed")
+  inspect(cur.revision, content="4")
+  inspect(cur.tokens.length(), content="0")
+  inspect(
+    trace.join("|"),
+    content="task_c@r2=complete-work-item:task_c->task_c;flow:task_c->inner_join;status:waiting|task_a@r3=complete-work-item:task_a->task_a;flow:task_a->outer_join;status:waiting|task_b@r4=complete-work-item:task_b->task_b;flow:task_b->inner_join;parallel-join:inner_join->outer_join;parallel-join:outer_join->end;end:end->;status:completed",
+  )
+}

@@ -60,7 +60,9 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run Playwright real-browser E2E tests
-        run: npm run test:e2e
+        run: |
+          npm run test:e2e
+          npm run test:e2e:durability
 
       - name: Verify clean-environment npm pack consumer
         run: npm run verify:consumer
