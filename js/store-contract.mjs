@@ -82,6 +82,18 @@ export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export const PAYLOAD_HASH_VERSION = "sha256-v1";
+const LEGACY_FNV_HASH_RE = /^[0-9a-f]{8}:\d+$/;
+
+export function isLegacyPayloadHash(hash) {
+  return typeof hash === "string" && LEGACY_FNV_HASH_RE.test(hash);
+}
+
+/**
+ * Legacy 32-bit FNV-1a payload hash retained for synchronous snapshot
+ * fingerprinting and backward-compatible verification of pre-existing receipts.
+ * New command receipts use `hashCommandPayload` (SHA-256 over canonical JSON).
+ */
 export function hashPayload(value) {
   const json = canonicalJson(value ?? null);
   let h = 2166136261;
@@ -90,6 +102,39 @@ export function hashPayload(value) {
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(16).padStart(8, "0") + ":" + json.length;
+}
+
+/**
+ * Computes versioned SHA-256 (`sha256-v1:<64-hex>`) over canonical JSON UTF-8 bytes.
+ * Always compute outside IndexedDB transactions to avoid premature tx auto-commit.
+ */
+export async function hashCommandPayload(value) {
+  const json = canonicalJson(value ?? null);
+  const digest = await sha256HexUtf8(json);
+  return `${PAYLOAD_HASH_VERSION}:${digest}`;
+}
+
+export function detectPayloadHashVersion(hash) {
+  if (isLegacyPayloadHash(hash)) return "fnv1a-32";
+  if (typeof hash === "string" && hash.startsWith(`${PAYLOAD_HASH_VERSION}:`)) {
+    return PAYLOAD_HASH_VERSION;
+  }
+  return null;
+}
+
+/**
+ * Compares a persisted receipt hash against an incoming command's SHA-256 hash,
+ * falling back to legacy 32-bit FNV-1a comparison ONLY when the persisted receipt
+ * was recorded in the legacy `<8-hex>:<len>` format (never fabricating SHA-256
+ * for unstored historical payloads).
+ */
+export function matchesReceiptPayloadHash(existingHash, incomingHash, legacyIncomingHash = null) {
+  if (typeof existingHash !== "string" || existingHash.length === 0) return false;
+  if (existingHash === incomingHash) return true;
+  if (isLegacyPayloadHash(existingHash) && typeof legacyIncomingHash === "string") {
+    return existingHash === legacyIncomingHash;
+  }
+  return false;
 }
 
 /**
@@ -892,11 +937,20 @@ export class MemoryBpmsStore {
     return { purged: count };
   }
 
-  async commitPlan({ instanceId, commandId, payloadHash, expectedRevision, nextInstance, journalEntry, response }) {
+  async commitPlan({
+    instanceId,
+    commandId,
+    payloadHash,
+    legacyPayloadHash = null,
+    expectedRevision,
+    nextInstance,
+    journalEntry,
+    response,
+  }) {
     const receiptKey = `${instanceId}::${commandId}`;
     const existingReceipt = this.receipts.get(receiptKey);
     if (existingReceipt) {
-      if (existingReceipt.payloadHash !== payloadHash) {
+      if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
         return {
           ok: false,
           error_code: "command-id-conflict",
@@ -944,6 +998,7 @@ export class MemoryBpmsStore {
       instanceId,
       commandId,
       payloadHash,
+      hashVersion: detectPayloadHashVersion(payloadHash),
       state: "completed",
       response: structuredClone(response),
     });
@@ -967,6 +1022,7 @@ export class MemoryBpmsStore {
     const currentArchivedKeys = new Set(this.archivedLegacy.keys());
     return inspectBackupBundle(bundle, currentSnapshot, {
       currentArchivedKeys,
+      conflictPolicy: options.conflictPolicy,
       testLegacyDigests: options.testLegacyDigests,
     });
   }

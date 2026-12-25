@@ -1,0 +1,277 @@
+import "fake-indexeddb/auto";
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  BpmsRuntime,
+  IndexedDbBpmsStore,
+  LIBRARY_BATCH_RESERVATION_XML,
+  LIBRARY_RETURN_XML,
+  MemoryBpmsStore,
+  PAYLOAD_HASH_VERSION,
+  hashCommandPayload,
+  hashPayload,
+  isLegacyPayloadHash,
+  matchesReceiptPayloadHash,
+} from "../js/index.mjs";
+
+function deleteDb(name) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.deleteDatabase(name);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+test("hashCommandPayload produces versioned canonical SHA-256 and supports legacy FNV-1a verification", async () => {
+  const h1 = await hashCommandPayload({ b: 2, a: "みどり図書館😀", nested: { z: true, y: null } });
+  const h2 = await hashCommandPayload({ nested: { y: null, z: true }, a: "みどり図書館😀", b: 2 });
+  assert.equal(h1, h2);
+  assert.match(h1, new RegExp(`^${PAYLOAD_HASH_VERSION}:[0-9a-f]{64}$`));
+  assert.equal(isLegacyPayloadHash(h1), false);
+
+  const legacy = hashPayload({ a: 1, b: 2 });
+  assert.equal(isLegacyPayloadHash(legacy), true);
+  assert.equal(matchesReceiptPayloadHash(legacy, h1, legacy), true);
+  assert.equal(matchesReceiptPayloadHash(legacy, h1, hashPayload({ a: 1, b: 3 })), false);
+  assert.equal(matchesReceiptPayloadHash(h1, h2, legacy), true);
+  assert.equal(matchesReceiptPayloadHash(h1, await hashCommandPayload({ different: true }), legacy), false);
+});
+
+for (const [label, makeStore] of [
+  ["memory", async () => new MemoryBpmsStore()],
+  [
+    "indexeddb",
+    async (t) => {
+      const dbName = `bpms_test_conc_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+      t.after(() => deleteDb(dbName));
+      return new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+    },
+  ],
+]) {
+  test(`${label}: idempotency replay, conflict rejection, and legacy receipt compatibility`, async (t) => {
+    const store = await makeStore(t);
+    let now = 1_700_000_000_000;
+    const runtime = new BpmsRuntime({ store, clock: () => now });
+    const deployed = await runtime.deployDefinition({ xml: LIBRARY_RETURN_XML });
+    assert.equal(deployed.ok, true);
+
+    const start1 = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-idem-1",
+      commandId: "cmd-start-1",
+      actor: "patron-1",
+      variables: { bookId: "B-100" },
+    });
+    assert.equal(start1.ok, true);
+    assert.equal(start1.replayed, false);
+
+    // Receipt stored with sha256-v1 version
+    const receipt = await store.getReceipt("case-idem-1", "cmd-start-1");
+    assert.ok(receipt);
+    assert.match(receipt.payloadHash, /^sha256-v1:[0-9a-f]{64}$/);
+    assert.equal(receipt.hashVersion, PAYLOAD_HASH_VERSION);
+
+    // Identical command replays cleanly
+    const startReplay = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-idem-1",
+      commandId: "cmd-start-1",
+      actor: "patron-1",
+      variables: { bookId: "B-100" },
+    });
+    assert.equal(startReplay.ok, true);
+    assert.equal(startReplay.replayed, true);
+    assert.equal(startReplay.instance.revision, start1.instance.revision);
+
+    // Same commandId with different payload is rejected
+    const startConflict = await runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-idem-1",
+      commandId: "cmd-start-1",
+      actor: "patron-1",
+      variables: { bookId: "B-999" },
+    });
+    assert.equal(startConflict.ok, false);
+    assert.equal(startConflict.error_code, "command-id-conflict");
+
+    // Legacy 32-bit FNV-1a receipt still replays identical payload and rejects conflict
+    const item = start1.instance.work_items.find((w) => w.status === "open");
+    assert.ok(item);
+    const legacyCmd = {
+      op: "claim",
+      instanceId: "case-idem-1",
+      activationId: item.activation_id,
+      actor: "staff-legacy",
+      actorRole: item.candidate_role,
+    };
+    const legacyHash = hashPayload(legacyCmd);
+    const fakeResponse = { instance: start1.instance };
+    const commitLegacy = await store.commitPlan({
+      instanceId: "case-idem-1",
+      commandId: "cmd-legacy-claim",
+      payloadHash: legacyHash,
+      expectedRevision: start1.instance.revision,
+      nextInstance: start1.instance,
+      journalEntry: null,
+      response: fakeResponse,
+    });
+    assert.equal(commitLegacy.ok, true);
+
+    const replayLegacy = await runtime.claimWorkItem({
+      instanceId: "case-idem-1",
+      activationId: item.activation_id,
+      actor: "staff-legacy",
+      actorRole: item.candidate_role,
+      commandId: "cmd-legacy-claim",
+    });
+    assert.equal(replayLegacy.ok, true);
+    assert.equal(replayLegacy.replayed, true);
+
+    const conflictLegacy = await runtime.claimWorkItem({
+      instanceId: "case-idem-1",
+      activationId: item.activation_id,
+      actor: "staff-other",
+      actorRole: item.candidate_role,
+      commandId: "cmd-legacy-claim",
+    });
+    assert.equal(conflictLegacy.ok, false);
+    assert.equal(conflictLegacy.error_code, "command-id-conflict");
+  });
+
+  test(`${label}: concurrent claim, concurrent complete, stale expectedRevision, parallel completion, and duplicate timer firing`, async (t) => {
+    const store = await makeStore(t);
+    let now = 1_700_000_000_000;
+    const runtimeA = new BpmsRuntime({ store, clock: () => now });
+    const runtimeB = new BpmsRuntime({ store, clock: () => now });
+
+    const deployed = await runtimeA.deployDefinition({ xml: LIBRARY_BATCH_RESERVATION_XML });
+    assert.equal(deployed.ok, true);
+
+    const started = await runtimeA.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-conc-1",
+      commandId: "cmd-conc-start",
+      actor: "patron-1",
+    });
+    assert.equal(started.ok, true);
+    const firstItem = started.instance.work_items.find((w) => w.status === "open");
+    assert.ok(firstItem);
+
+    // 1. Two tabs observing the same revision claim the same task concurrently -> exactly one succeeds
+    const [claimA, claimB] = await Promise.all([
+      runtimeA.claimWorkItem({
+        instanceId: "case-conc-1",
+        activationId: firstItem.activation_id,
+        actor: "tab-a",
+        actorRole: firstItem.candidate_role,
+        commandId: "cmd-claim-a",
+        expectedRevision: started.instance.revision,
+      }),
+      runtimeB.claimWorkItem({
+        instanceId: "case-conc-1",
+        activationId: firstItem.activation_id,
+        actor: "tab-b",
+        actorRole: firstItem.candidate_role,
+        commandId: "cmd-claim-b",
+        expectedRevision: started.instance.revision,
+      }),
+    ]);
+    assert.equal([claimA.ok, claimB.ok].filter(Boolean).length, 1);
+
+    // 2. Stale expectedRevision is rejected cleanly
+    const stale = await runtimeA.completeWorkItem({
+      instanceId: "case-conc-1",
+      activationId: firstItem.activation_id,
+      actor: "tab-a",
+      actorRole: firstItem.candidate_role,
+      input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
+      commandId: "cmd-stale",
+      expectedRevision: 0,
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error_code, "revision-conflict");
+
+    // 3. Two tabs complete the same task concurrently -> exactly one succeeds, no duplicate journal
+    const winner = claimA.ok ? "tab-a" : "tab-b";
+    const [compA, compB] = await Promise.all([
+      runtimeA.completeWorkItem({
+        instanceId: "case-conc-1",
+        activationId: firstItem.activation_id,
+        actor: winner,
+        actorRole: firstItem.candidate_role,
+        input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
+        commandId: "cmd-comp-a",
+      }),
+      runtimeB.completeWorkItem({
+        instanceId: "case-conc-1",
+        activationId: firstItem.activation_id,
+        actor: winner,
+        actorRole: firstItem.candidate_role,
+        input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
+        commandId: "cmd-comp-b",
+      }),
+    ]);
+    assert.equal([compA.ok, compB.ok].filter(Boolean).length, 1);
+
+    // Approve to reach parallel fork
+    const reviewItem = (await store.getInstance("case-conc-1")).work_items.find((w) => w.status === "open");
+    assert.ok(reviewItem);
+    const approved = await runtimeA.completeWorkItem({
+      instanceId: "case-conc-1",
+      activationId: reviewItem.activation_id,
+      actor: "staff-1",
+      actorRole: reviewItem.candidate_role,
+      input: { reviewDecision: "accept", revisionReason: "確認済み" },
+      commandId: "cmd-approve",
+    });
+    assert.equal(approved.ok, true);
+
+    // 4. Concurrent completion of parallel branches -> both succeed without lost update
+    const openParallel = approved.instance.work_items.filter((w) => w.status === "open");
+    assert.equal(openParallel.length, 2);
+    const upperItem = openParallel.find((w) => w.node_id === "reserveUpperVolume");
+    const lowerItem = openParallel.find((w) => w.node_id === "reserveLowerVolume");
+    assert.ok(upperItem && lowerItem);
+    const [parA, parB] = await Promise.all([
+      runtimeA.completeWorkItem({
+        instanceId: "case-conc-1",
+        activationId: upperItem.activation_id,
+        actor: "staff-a",
+        actorRole: upperItem.candidate_role,
+        input: { upperVolumeReady: true, upperShelfCode: "010-M-1", upperNote: "確保" },
+        commandId: "cmd-par-a",
+      }),
+      runtimeB.completeWorkItem({
+        instanceId: "case-conc-1",
+        activationId: lowerItem.activation_id,
+        actor: "staff-b",
+        actorRole: lowerItem.candidate_role,
+        input: { lowerVolumeReady: true, lowerShelfCode: "010-M-2", lowerNote: "確保" },
+        commandId: "cmd-par-b",
+      }),
+    ]);
+    assert.equal(parA.ok, true);
+    assert.equal(parB.ok, true);
+
+    // 5. Duplicate timer firing from multiple tabs -> fires exactly once
+    const afterJoin = await store.getInstance("case-conc-1");
+    const pendingTimer = afterJoin.timers.find((tm) => tm.status === "pending");
+    assert.ok(pendingTimer);
+    now = pendingTimer.due_at_ms + 1000;
+
+    const [tickA, tickB] = await Promise.all([
+      runtimeA.tickDueTimers(),
+      runtimeB.tickDueTimers(),
+    ]);
+    assert.equal(tickA.fired.length + tickB.fired.length, 1);
+
+    // Subsequent tick does not refire
+    const tickC = await runtimeA.tickDueTimers();
+    assert.equal(tickC.fired.length, 0);
+
+    // Journal revisions are strictly monotonic with zero duplicates
+    const journal = await store.getJournal("case-conc-1");
+    const revisions = journal.map((j) => j.revision);
+    assert.equal(new Set(revisions).size, revisions.length);
+  });
+}

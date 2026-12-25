@@ -9,7 +9,7 @@ import { bpms_invoke } from "../dist/bpms_core.mjs";
 import { inspectBpmnXml } from "./bpmn-parser.mjs";
 import { evaluateXorConditions } from "./feel-adapter.mjs";
 import { FORM_REGISTRY } from "./examples.mjs";
-import { hashPayload, MemoryBpmsStore, sha256HexUtf8 } from "./store-contract.mjs";
+import { hashCommandPayload, hashPayload, matchesReceiptPayloadHash, MemoryBpmsStore, sha256HexUtf8 } from "./store-contract.mjs";
 
 function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
@@ -236,14 +236,17 @@ export class BpmsRuntime {
       };
     }
     const observedTimeMs = this.clock();
-    const payloadHash = hashPayload({ op: "start", definitionVersionId, instanceId, actor, variables });
+    const commandPayload = { op: "start", definitionVersionId, instanceId, actor, variables };
+    const payloadHash = await hashCommandPayload(commandPayload);
+    const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
     if (existingReceipt) {
+      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
       const check = invokeKernel({
         op: "check_receipt",
         existing_state: existingReceipt.state,
         existing_hash: existingReceipt.payloadHash,
-        incoming_hash: payloadHash,
+        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
         return { ok: true, replayed: true, ...existingReceipt.response };
@@ -281,6 +284,7 @@ export class BpmsRuntime {
       instanceId,
       commandId,
       payloadHash,
+      legacyPayloadHash,
       expectedRevision: 0,
       nextInstance,
       journalEntry: plan.journal_entry,
@@ -290,15 +294,18 @@ export class BpmsRuntime {
     return { ok: true, replayed: commit.replayed, ...commit.response };
   }
 
-  async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd") }) {
-    const payloadHash = hashPayload({ op: "claim", instanceId, activationId, actor, actorRole });
+  async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd"), expectedRevision = null }) {
+    const commandPayload = { op: "claim", instanceId, activationId, actor, actorRole };
+    const payloadHash = await hashCommandPayload(commandPayload);
+    const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
     if (existingReceipt) {
+      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
       const check = invokeKernel({
         op: "check_receipt",
         existing_state: existingReceipt.state,
         existing_hash: existingReceipt.payloadHash,
-        incoming_hash: payloadHash,
+        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
         return { ok: true, replayed: true, ...existingReceipt.response };
@@ -314,11 +321,12 @@ export class BpmsRuntime {
     if (!inst) {
       return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
     }
+    const targetRev = expectedRevision ?? inst.revision;
     const observedTimeMs = this.clock();
     const plan = invokeKernel({
       op: "claim_work_item",
       snapshot: inst,
-      expected_revision: inst.revision,
+      expected_revision: targetRev,
       activation_id: activationId,
       command_id: commandId,
       actor,
@@ -333,7 +341,8 @@ export class BpmsRuntime {
       instanceId,
       commandId,
       payloadHash,
-      expectedRevision: inst.revision,
+      legacyPayloadHash,
+      expectedRevision: targetRev,
       nextInstance,
       journalEntry: plan.journal_entry,
       response,
@@ -351,14 +360,17 @@ export class BpmsRuntime {
     commandId = makeId("cmd"),
     expectedRevision = null,
   }) {
-    const payloadHash = hashPayload({ op: "complete", instanceId, activationId, actor, actorRole, input });
+    const commandPayload = { op: "complete", instanceId, activationId, actor, actorRole, input };
+    const payloadHash = await hashCommandPayload(commandPayload);
+    const legacyPayloadHash = hashPayload(commandPayload);
     const existingReceipt = await this.store.getReceipt(instanceId, commandId);
     if (existingReceipt) {
+      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
       const check = invokeKernel({
         op: "check_receipt",
         existing_state: existingReceipt.state,
         existing_hash: existingReceipt.payloadHash,
-        incoming_hash: payloadHash,
+        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
       });
       if (check.status === "replay") {
         return { ok: true, replayed: true, ...existingReceipt.response };
@@ -427,6 +439,7 @@ export class BpmsRuntime {
         instanceId,
         commandId,
         payloadHash,
+        legacyPayloadHash,
         expectedRevision: targetRev,
         nextInstance,
         journalEntry: plan.journal_entry,
@@ -456,7 +469,9 @@ export class BpmsRuntime {
       if (!def) continue;
 
       const commandId = `timer:${timer.step_key}`;
-      const payloadHash = hashPayload({ op: "fire_timer", timerId: timer.timer_id, stepKey: timer.step_key });
+      const timerPayload = { op: "fire_timer", timerId: timer.timer_id, stepKey: timer.step_key };
+      const payloadHash = await hashCommandPayload(timerPayload);
+      const legacyPayloadHash = hashPayload(timerPayload);
       const conditions = evaluateXorConditions(def.xml, inst.variables ?? {});
       const plan = invokeKernel({
         op: "fire_timer",
@@ -476,6 +491,7 @@ export class BpmsRuntime {
         instanceId: timer.instance_id,
         commandId,
         payloadHash,
+        legacyPayloadHash,
         expectedRevision: inst.revision,
         nextInstance,
         journalEntry: plan.journal_entry,
