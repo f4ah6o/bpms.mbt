@@ -316,10 +316,15 @@ test("parseProcessIr and adaptCanonicalProcessIr enforce explicit multi-process 
     "parseProcessIr must reject ambiguous multi-executable XML instead of silently picking first process",
   );
 
-  const inspectedAlpha = inspectBpmnXml(MULTI_EXEC_XML, { processId: "proc_alpha" });
-  assert.equal(inspectedAlpha.ok, true);
+  const fullCanonicalIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    processes: [
+      { id: "proc_alpha", name: "Alpha", is_executable: true, nodes: [], flows: [] },
+      { id: "proc_beta", name: "Beta", is_executable: true, nodes: [], flows: [] },
+    ],
+  };
   assert.throws(
-    () => adaptCanonicalProcessIr(inspectedAlpha.canonicalIr),
+    () => adaptCanonicalProcessIr(fullCanonicalIr),
     (err) => err?.code === "ambiguous-process-selection",
     "adaptCanonicalProcessIr must reject ambiguous multi-executable canonical IR when processId is omitted",
   );
