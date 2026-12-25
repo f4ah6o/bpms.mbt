@@ -1,0 +1,9 @@
+node_modules/
+_build/
+target/
+dist/
+site/dist/
+.mooncakes/
+*.log
+*.tgz
+.DS_Store
