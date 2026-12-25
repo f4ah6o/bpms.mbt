@@ -209,6 +209,36 @@ async function runMultiTabRaceTest(repoUrl) {
       }, initArgs),
     ]);
 
+    // Race 0: Two tabs concurrently deploy the exact same XML with different labels -> distinct versions, zero overwrites
+    const [depTabA, depTabB] = await Promise.all([
+      tabA.evaluate(() =>
+        window.__rt.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML, label: "Tab A Deploy" }),
+      ),
+      tabB.evaluate(() =>
+        window.__rt.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML, label: "Tab B Deploy" }),
+      ),
+    ]);
+    assert.equal(depTabA.ok, true, "Tab A concurrent deploy should succeed");
+    assert.equal(depTabB.ok, true, "Tab B concurrent deploy should succeed");
+    assert.notEqual(
+      depTabA.definition.definitionVersionId,
+      depTabB.definition.definitionVersionId,
+      "2-tab concurrent deploys must receive distinct definitionVersionIds",
+    );
+    assert.deepEqual(
+      [depTabA.definition.version, depTabB.definition.version].sort((a, b) => a - b),
+      [1, 2],
+    );
+    const verifiedDeploys = await tabA.evaluate(
+      async ({ idA, idB }) => ({
+        a: await window.__store.getDefinition(idA),
+        b: await window.__store.getDefinition(idB),
+      }),
+      { idA: depTabA.definition.definitionVersionId, idB: depTabB.definition.definitionVersionId },
+    );
+    assert.equal(verifiedDeploys.a?.name, "Tab A Deploy");
+    assert.equal(verifiedDeploys.b?.name, "Tab B Deploy");
+
     // Deploy & start instance in Tab A
     const started = await tabA.evaluate(async () => {
       const dep = await window.__rt.deployDefinition({ xml: window.__bpms.LIBRARY_BATCH_RESERVATION_XML });

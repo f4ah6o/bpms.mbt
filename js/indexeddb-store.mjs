@@ -18,6 +18,7 @@ import {
   matchesReceiptPayloadHash,
   PRODUCTION_DB_NAME,
   QUARANTINE_REASON,
+  allocateNextDefinitionRecord,
   buildArchiveEntries,
   buildLegacyArchiveExport,
   classifySnapshotForQuarantine,
@@ -26,6 +27,7 @@ import {
   createEmptyCounts,
   createStructuredError,
   inspectBackupBundle,
+  makeDefinitionSeqKey,
   resolveInitialLibraryDeployment,
   resolveLegacyDigestSet,
   sha256HexUtf8,
@@ -366,6 +368,19 @@ export class IndexedDbBpmsStore {
 
       if (deployPlan.action === "deploy" || deployPlan.action === "deploy-renamed") {
         defStore.put(deployPlan.definition);
+        if (deployPlan.definition.processId && Number.isInteger(deployPlan.definition.version)) {
+          const seqKey = makeDefinitionSeqKey(deployPlan.definition.processId);
+          const curSeq = await reqPromise(metaStore.get(seqKey));
+          const prev = Number.isInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
+          if (deployPlan.definition.version > prev) {
+            metaStore.put({
+              key: seqKey,
+              processId: deployPlan.definition.processId,
+              lastVersion: deployPlan.definition.version,
+              updatedAtMs: nowMs,
+            });
+          }
+        }
       }
 
       metaStore.put({
@@ -433,11 +448,55 @@ export class IndexedDbBpmsStore {
     return { purged: keys.length };
   }
 
+  /**
+   * Atomically allocates the next monotonic version number and inserts a new
+   * definition record inside a single readwrite transaction over `definitions`
+   * and `meta`. Uses `defStore.add()` so an existing definitionVersionId can
+   * never be overwritten even under concurrent multi-tab deploys.
+   * Digest computation MUST occur before calling this method.
+   */
+  async allocateAndPutDefinition(payload) {
+    const db = await this.open();
+    const seqKey = makeDefinitionSeqKey(payload.processId);
+    const tx = db.transaction(["definitions", "meta"], "readwrite");
+    const done = txDone(tx);
+    const defStore = tx.objectStore("definitions");
+    const metaStore = tx.objectStore("meta");
+
+    const [existingDefs, seqRecord] = await Promise.all([
+      reqPromise(defStore.getAll()),
+      reqPromise(metaStore.get(seqKey)),
+    ]);
+    const { record, nextSeqRecord } = allocateNextDefinitionRecord(existingDefs, seqRecord ?? null, payload);
+
+    // Use `add` (never `put`) so IndexedDB enforces no overwrite of an existing ID.
+    defStore.add(record);
+    metaStore.put(nextSeqRecord);
+    await done;
+
+    this.notify("definition-deployed", { definitionVersionId: record.definitionVersionId });
+    return structuredClone(record);
+  }
+
   async putDefinition(defRecord) {
     const db = await this.open();
-    const tx = db.transaction(["definitions"], "readwrite");
+    const tx = db.transaction(["definitions", "meta"], "readwrite");
     const done = txDone(tx);
     tx.objectStore("definitions").put(defRecord);
+    if (defRecord?.processId && Number.isInteger(defRecord.version) && defRecord.version > 0) {
+      const metaStore = tx.objectStore("meta");
+      const seqKey = makeDefinitionSeqKey(defRecord.processId);
+      const curSeq = await reqPromise(metaStore.get(seqKey));
+      const prev = Number.isInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
+      if (defRecord.version > prev) {
+        metaStore.put({
+          key: seqKey,
+          processId: defRecord.processId,
+          lastVersion: defRecord.version,
+          updatedAtMs: defRecord.deployedAtMs ?? Date.now(),
+        });
+      }
+    }
     await done;
     this.notify("definition-deployed", { definitionVersionId: defRecord.definitionVersionId });
     return defRecord;
@@ -451,9 +510,25 @@ export class IndexedDbBpmsStore {
 
   async deleteDefinition(definitionVersionId) {
     const db = await this.open();
-    const tx = db.transaction(["definitions"], "readwrite");
+    const tx = db.transaction(["definitions", "meta"], "readwrite");
     const done = txDone(tx);
-    tx.objectStore("definitions").delete(definitionVersionId);
+    const defStore = tx.objectStore("definitions");
+    const metaStore = tx.objectStore("meta");
+    const existing = await reqPromise(defStore.get(definitionVersionId));
+    if (existing?.processId && Number.isInteger(existing.version) && existing.version > 0) {
+      const seqKey = makeDefinitionSeqKey(existing.processId);
+      const curSeq = await reqPromise(metaStore.get(seqKey));
+      const prev = Number.isInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
+      if (existing.version > prev) {
+        metaStore.put({
+          key: seqKey,
+          processId: existing.processId,
+          lastVersion: existing.version,
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+    defStore.delete(definitionVersionId);
     await done;
     this.notify("definition-deleted", { definitionVersionId });
   }
@@ -700,8 +775,27 @@ export class IndexedDbBpmsStore {
         continue;
       }
 
+      const metaStore = tx.objectStore("meta");
+      const maxVersionByProcess = new Map();
       for (const def of activeUpserts.definitions) {
         defStore.put(def);
+        if (def?.processId && Number.isInteger(def.version) && def.version > 0) {
+          const prevMax = maxVersionByProcess.get(def.processId) ?? 0;
+          if (def.version > prevMax) maxVersionByProcess.set(def.processId, def.version);
+        }
+      }
+      for (const [procId, maxVer] of maxVersionByProcess.entries()) {
+        const seqKey = makeDefinitionSeqKey(procId);
+        const curSeq = await reqPromise(metaStore.get(seqKey));
+        const prev = Number.isInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
+        if (maxVer > prev) {
+          metaStore.put({
+            key: seqKey,
+            processId: procId,
+            lastVersion: maxVer,
+            updatedAtMs: Date.now(),
+          });
+        }
       }
       for (const inst of activeUpserts.instances) {
         instStore.put(inst);
