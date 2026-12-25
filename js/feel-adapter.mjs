@@ -6,10 +6,13 @@
  *   - When canonical Process IR (`ir`) is provided, synthesizes a minimal single-process
  *     BPMN XML strictly from `ir.flows` (zero regex XML re-parsing) so non-selected
  *     processes can never leak errors or exhaust the document expression budget.
+ *   - Preserves document-level `<bpmn:definitions expressionLanguage="...">` from
+ *     canonical IR (or recovered XML) instead of overwriting it with FEEL.
  *   - For legacy persisted definitions whose IR flows omit `condition_language`,
- *     recovers per-flow condition language from `xml` via @f12o/bpmn's canonical
- *     `exportProcessIR` (scoped to `ir.process_id`) so non-FEEL expressions are
- *     never silently evaluated as FEEL.
+ *     recovers per-flow condition language and document expressionLanguage from `xml`
+ *     via @f12o/bpmn's canonical `exportProcessIR` (scoped to `ir.process_id`) and
+ *     fails closed (never defaulting to FEEL and never falling back to unscoped raw XML)
+ *     for any flow whose language cannot be recovered.
  *   - No eval, arbitrary script execution, or variable mutation.
  */
 import * as bpmn from "@f12o/bpmn";
@@ -53,10 +56,30 @@ function recoverConditionLanguagesFromXml(xml, processId) {
         langByFlowId.set(f.id, f.condition?.language ? String(f.condition.language).trim() : "");
       }
     }
-    return langByFlowId;
+    const docExpressionLanguage =
+      typeof canonicalIr?.expression_language === "string"
+        ? canonicalIr.expression_language.trim()
+        : "";
+    return { langByFlowId, docExpressionLanguage };
   } catch {
     return null;
   }
+}
+
+function resolveDocumentExpressionLanguage(ir, recovered) {
+  if (typeof ir?.expression_language === "string" && ir.expression_language.trim().length > 0) {
+    return ir.expression_language.trim();
+  }
+  if (
+    typeof ir?.canonical_ir?.expression_language === "string" &&
+    ir.canonical_ir.expression_language.trim().length > 0
+  ) {
+    return ir.canonical_ir.expression_language.trim();
+  }
+  if (recovered && typeof recovered.docExpressionLanguage === "string" && recovered.docExpressionLanguage.length > 0) {
+    return recovered.docExpressionLanguage;
+  }
+  return DEFAULT_FEEL_LANGUAGE;
 }
 
 function buildScopedConditionXml(ir, flowSet, rawXml) {
@@ -65,35 +88,52 @@ function buildScopedConditionXml(ir, flowSet, rawXml) {
     if (flowSet && !flowSet.has(f.id)) return false;
     return true;
   });
-  if (flows.length === 0) return { xml: null, unrecoverableLegacy: false };
+  if (flows.length === 0) {
+    return { xml: null, missingLanguageFlowIds: [] };
+  }
 
-  const needsRecovery = flows.some((f) => typeof f.condition_language !== "string");
-  let recoveredLangs = null;
-  if (needsRecovery) {
-    recoveredLangs = recoverConditionLanguagesFromXml(rawXml, ir?.process_id);
-    if (!recoveredLangs) {
-      // Cannot safely assume FEEL when legacy IR lacks condition_language and XML recovery failed.
-      return { xml: null, unrecoverableLegacy: true };
+  const needsFlowRecovery = flows.some((f) => typeof f.condition_language !== "string");
+  const hasDocLangMetadata =
+    typeof ir?.expression_language === "string" ||
+    (ir?.canonical_ir !== undefined && ir?.canonical_ir !== null);
+  const needsDocLangRecovery =
+    !hasDocLangMetadata &&
+    flows.some((f) => typeof f.condition_language !== "string" || f.condition_language.trim() === "");
+
+  let recovered = null;
+  if (needsFlowRecovery || needsDocLangRecovery) {
+    recovered = recoverConditionLanguagesFromXml(rawXml, ir?.process_id);
+  }
+
+  const missingLanguageFlowIds = [];
+  const evaluableFlows = [];
+  for (const f of flows) {
+    if (typeof f.condition_language === "string") {
+      evaluableFlows.push({ flow: f, resolvedLang: f.condition_language.trim() });
+    } else if (recovered && recovered.langByFlowId.has(f.id)) {
+      evaluableFlows.push({ flow: f, resolvedLang: recovered.langByFlowId.get(f.id) });
+    } else {
+      // Fail closed: never assume FEEL and never fall back to unscoped raw XML.
+      missingLanguageFlowIds.push(f.id);
     }
   }
 
-  const flowXml = flows
-    .map((f) => {
-      const resolvedLang =
-        typeof f.condition_language === "string"
-          ? f.condition_language
-          : (recoveredLangs?.get(f.id) ?? "");
-      const langAttr = resolvedLang
-        ? ` language="${escapeXmlAttr(resolvedLang)}"`
-        : "";
+  if (evaluableFlows.length === 0) {
+    return { xml: null, missingLanguageFlowIds };
+  }
+
+  const docExprLang = resolveDocumentExpressionLanguage(ir, recovered);
+  const flowXml = evaluableFlows
+    .map(({ flow: f, resolvedLang }) => {
+      const langAttr = resolvedLang ? ` language="${escapeXmlAttr(resolvedLang)}"` : "";
       return `    <bpmn:sequenceFlow id="${escapeXmlAttr(f.id)}" sourceRef="${escapeXmlAttr(f.source || "s")}" targetRef="${escapeXmlAttr(f.target || "t")}"><bpmn:conditionExpression${langAttr}>${escapeXmlText(f.condition_expr)}</bpmn:conditionExpression></bpmn:sequenceFlow>`;
     })
     .join("\n");
 
   const procId = escapeXmlAttr(ir?.process_id || "selected_process");
   return {
-    xml: `<?xml version="1.0" encoding="UTF-8"?>\n<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" expressionLanguage="${DEFAULT_FEEL_LANGUAGE}" id="ScopedFeelDefs">\n  <bpmn:process id="${procId}" isExecutable="true">\n${flowXml}\n  </bpmn:process>\n</bpmn:definitions>`,
-    unrecoverableLegacy: false,
+    xml: `<?xml version="1.0" encoding="UTF-8"?>\n<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" expressionLanguage="${escapeXmlAttr(docExprLang)}" id="ScopedFeelDefs">\n  <bpmn:process id="${procId}" isExecutable="true">\n${flowXml}\n  </bpmn:process>\n</bpmn:definitions>`,
+    missingLanguageFlowIds,
   };
 }
 
@@ -106,27 +146,22 @@ export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null
         : null;
 
   let targetXml = xml;
+  const conditions = [];
   if (ir && Array.isArray(ir.flows)) {
     const scoped = buildScopedConditionXml(ir, flowSet, xml);
-    if (scoped.unrecoverableLegacy) {
-      if (typeof xml === "string" && xml.length > 0) {
-        targetXml = xml;
-      } else {
-        return [
-          {
-            flow_id: "*",
-            ok: false,
-            matched: false,
-            error: "Legacy IR is missing condition_language and source XML is unavailable",
-            error_kind: "missing-condition-language",
-          },
-        ];
-      }
-    } else if (!scoped.xml) {
-      return [];
-    } else {
-      targetXml = scoped.xml;
+    for (const flowId of scoped.missingLanguageFlowIds) {
+      conditions.push({
+        flow_id: flowId,
+        ok: false,
+        matched: false,
+        error: `Legacy IR for flow ${flowId} is missing condition_language and could not be recovered from source XML`,
+        error_kind: "missing-condition-language",
+      });
     }
+    if (!scoped.xml) {
+      return conditions;
+    }
+    targetXml = scoped.xml;
   }
 
   let results;
@@ -134,6 +169,7 @@ export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null
     results = evaluateExpressions({ xml: targetXml }, variables);
   } catch (err) {
     return [
+      ...conditions,
       {
         flow_id: "*",
         ok: false,
@@ -144,7 +180,6 @@ export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null
     ];
   }
 
-  const conditions = [];
   for (const row of results) {
     if (row.role !== "conditionExpression") continue;
     if (flowSet && !flowSet.has(row.element_id)) continue;

@@ -4,6 +4,7 @@ import {
   BpmsRuntime,
   MemoryBpmsStore,
   evaluateXorConditions,
+  parseProcessIr,
 } from "../js/index.mjs";
 
 const LEGACY_NON_FEEL_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -23,6 +24,30 @@ const LEGACY_NON_FEEL_XML = `<?xml version="1.0" encoding="UTF-8"?>
     <bpmn:sequenceFlow id="f0" sourceRef="s1" targetRef="gw1"/>
     <bpmn:sequenceFlow id="f_js" sourceRef="gw1" targetRef="t_yes">
       <bpmn:conditionExpression language="javascript">approved = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_default" sourceRef="gw1" targetRef="e_default"/>
+    <bpmn:sequenceFlow id="f_done" sourceRef="t_yes" targetRef="e_yes"/>
+  </bpmn:process>
+</bpmn:definitions>`;
+
+const DOC_LEVEL_NON_FEEL_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpms="https://f4ah6o.github.io/bpms/ns"
+                  expressionLanguage="javascript"
+                  id="Defs_DocLevelNonFeel">
+  <bpmn:process id="proc_doc_lang" isExecutable="true">
+    <bpmn:startEvent id="s1"/>
+    <bpmn:exclusiveGateway id="gw1" default="f_default"/>
+    <bpmn:userTask id="t_yes" name="Yes Task">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.return@1"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="e_default"/>
+    <bpmn:endEvent id="e_yes"/>
+    <bpmn:sequenceFlow id="f0" sourceRef="s1" targetRef="gw1"/>
+    <bpmn:sequenceFlow id="f_inherited" sourceRef="gw1" targetRef="t_yes">
+      <bpmn:conditionExpression>approved = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_default" sourceRef="gw1" targetRef="e_default"/>
     <bpmn:sequenceFlow id="f_done" sourceRef="t_yes" targetRef="e_yes"/>
@@ -81,5 +106,85 @@ test("legacy persisted definition missing condition_language in IR does not mis-
     instanceId: "inst-legacy-lang-1",
     variables: { approved: true },
   });
-  assert.equal(started.ok, false, "Starting instance on legacy non-FEEL definition must fail rather than mis-branching to t_yes");
+  assert.equal(started.ok, true);
+  assert.equal(
+    started.instance.status,
+    "halted",
+    "Starting instance on legacy non-FEEL definition must halt with xor-expression-error rather than mis-branching to t_yes",
+  );
+  assert.equal(started.instance.work_items.length, 0);
+  assert.ok(
+    started.instance.diagnostics.some((d) => d.code === "xor-expression-error" && d.element_id === "f_js"),
+    `Expected xor-expression-error diagnostic for f_js, got ${JSON.stringify(started.instance.diagnostics)}`,
+  );
+});
+
+test("document-level definitions@expressionLanguage is preserved (not overwritten by FEEL) for both current and legacy IR", () => {
+  // 1. Freshly parsed canonical IR with document-level expressionLanguage="javascript"
+  const currentIr = parseProcessIr(DOC_LEVEL_NON_FEEL_XML);
+  const currentRes = evaluateXorConditions(
+    DOC_LEVEL_NON_FEEL_XML,
+    { approved: true },
+    ["f_inherited"],
+    currentIr,
+  );
+  const curCond = currentRes.find((c) => c.flow_id === "f_inherited");
+  assert.ok(curCond);
+  assert.equal(curCond.ok, false, "Document-level expressionLanguage=javascript must not be overwritten with FEEL");
+
+  // 2. Legacy IR omitting both canonical_ir and flow.condition_language
+  const legacyIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    process_id: "proc_doc_lang",
+    name: "proc_doc_lang",
+    is_executable: true,
+    nodes: currentIr.nodes,
+    flows: currentIr.flows.map(({ condition_language, ...rest }) => rest),
+  };
+  const legacyRes = evaluateXorConditions(
+    DOC_LEVEL_NON_FEEL_XML,
+    { approved: true },
+    ["f_inherited"],
+    legacyIr,
+  );
+  const legCond = legacyRes.find((c) => c.flow_id === "f_inherited");
+  assert.ok(legCond);
+  assert.equal(legCond.ok, false, "Legacy IR inheriting document-level expressionLanguage=javascript must not evaluate as FEEL");
+});
+
+test("partial or unrecoverable legacy IR fails closed with missing-condition-language without falling back to FEEL or raw XML", () => {
+  // Flow f_orphan exists in legacy IR without condition_language, but does not exist in XML
+  const partialLegacyIr = {
+    ir_version: "bpmn.mbt/process-ir@1",
+    process_id: "proc_legacy_lang",
+    name: "proc_legacy_lang",
+    is_executable: true,
+    nodes: [],
+    flows: [
+      { id: "f_orphan", source: "gw1", target: "t_yes", condition_expr: "approved = true", is_default: false },
+    ],
+  };
+
+  const partialRes = evaluateXorConditions(
+    LEGACY_NON_FEEL_XML,
+    { approved: true },
+    ["f_orphan"],
+    partialLegacyIr,
+  );
+  assert.equal(partialRes.length, 1);
+  assert.equal(partialRes[0].flow_id, "f_orphan");
+  assert.equal(partialRes[0].ok, false);
+  assert.equal(partialRes[0].error_kind, "missing-condition-language");
+
+  // Unparseable XML with legacy IR must also fail closed per-flow (no raw XML fallback)
+  const unparseableRes = evaluateXorConditions(
+    "<not-valid-xml",
+    { approved: true },
+    ["f_orphan"],
+    partialLegacyIr,
+  );
+  assert.equal(unparseableRes.length, 1);
+  assert.equal(unparseableRes[0].flow_id, "f_orphan");
+  assert.equal(unparseableRes[0].ok, false);
+  assert.equal(unparseableRes[0].error_kind, "missing-condition-language");
 });
