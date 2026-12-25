@@ -39,32 +39,43 @@ try {
   });
 
   const smokeScript = `
-import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BpmsRuntime, LIBRARY_RETURN_XML } from "@f4ah6o/bpms";
 
-function findPackageJson(startFile) {
+function findPackageRoot(startFile) {
   let dir = path.dirname(startFile);
   while (true) {
-    const candidate = path.join(dir, "package.json");
-    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) throw new Error("package.json not found from " + startFile);
     dir = parent;
   }
 }
 
-const bpmsEntry = import.meta.resolve("@f4ah6o/bpms");
-const reqFromBpms = createRequire(bpmsEntry);
-const bpmnEntry = reqFromBpms.resolve("@f12o/bpmn");
-const bpmnPkgPath = findPackageJson(bpmnEntry);
+const bpmsEntry = fileURLToPath(import.meta.resolve("@f4ah6o/bpms"));
+const bpmsRoot = findPackageRoot(bpmsEntry);
+const candidates = [
+  path.join(bpmsRoot, "node_modules", "@f12o", "bpmn"),
+  path.join(process.cwd(), "node_modules", "@f12o", "bpmn"),
+];
+const bpmnRoot = candidates.find((dir) => fs.existsSync(path.join(dir, "package.json")));
+if (!bpmnRoot) {
+  throw new Error("Could not locate installed @f12o/bpmn package in " + candidates.join(", "));
+}
+const bpmnPkgPath = path.join(bpmnRoot, "package.json");
 const bpmnPkg = JSON.parse(fs.readFileSync(bpmnPkgPath, "utf8"));
-const bpmnMod = await import(new URL("file://" + path.resolve(bpmnEntry)).href);
+const mainExport = bpmnPkg.exports?.["."];
+const relEntry = typeof mainExport === "string"
+  ? mainExport
+  : (mainExport?.import ?? mainExport?.default ?? bpmnPkg.main ?? "./index.js");
+const bpmnMod = await import(pathToFileURL(path.resolve(bpmnRoot, relEntry)).href);
 const hasExportProcessIR = typeof bpmnMod.exportProcessIR === "function";
 console.log(JSON.stringify({
   resolvedBpmnVersion: bpmnPkg.version,
   resolvedBpmnPkgPath: bpmnPkgPath,
+  bundledInsideBpms: bpmnRoot.startsWith(bpmsRoot),
   hasExportProcessIR,
 }, null, 2));
 if (!hasExportProcessIR) {
