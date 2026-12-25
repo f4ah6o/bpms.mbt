@@ -7,7 +7,7 @@
  */
 import { evaluateExpressions } from "@f12o/bpmn/expressions";
 
-export function evaluateXorConditions(xml, variables = {}) {
+export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null) {
   let results;
   try {
     results = evaluateExpressions({ xml }, variables);
@@ -23,9 +23,17 @@ export function evaluateXorConditions(xml, variables = {}) {
     ];
   }
 
+  const flowSet =
+    allowedFlowIds instanceof Set
+      ? allowedFlowIds
+      : Array.isArray(allowedFlowIds)
+        ? new Set(allowedFlowIds)
+        : null;
+
   const conditions = [];
   for (const row of results) {
     if (row.role !== "conditionExpression") continue;
+    if (flowSet && !flowSet.has(row.element_id)) continue;
     if (row.status === "evaluated" && typeof row.value === "boolean") {
       conditions.push({
         flow_id: row.element_id,

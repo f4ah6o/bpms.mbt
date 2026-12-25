@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseProcessIr, inspectBpmnXml, evaluateXorConditions } from "../js/index.mjs";
+import {
+  BpmsRuntime,
+  MemoryBpmsStore,
+  LIBRARY_RETURN_XML,
+  parseProcessIr,
+  inspectBpmnXml,
+  adaptCanonicalProcessIr,
+  listBpmnProcesses,
+  evaluateXorConditions,
+} from "../js/index.mjs";
 
 test("canonical Process IR ignores XML comments, decodes CDATA, and handles '>' inside attributes", () => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -128,4 +137,170 @@ test("FEEL adapter propagates structured error_kind for undefined variables and 
   const nonBool = withVar.find((c) => c.flow_id === "F_NonBool");
   assert.equal(nonBool.ok, false);
   assert.equal(nonBool.error_kind, "non_boolean_condition");
+});
+
+const MULTI_EXEC_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpms="https://f4ah6o.github.io/bpms/ns"
+                  expressionLanguage="https://www.omg.org/spec/DMN/20191111/FEEL/"
+                  id="Defs_MultiExec">
+  <bpmn:process id="proc_alpha" name="Alpha Process" isExecutable="true">
+    <bpmn:startEvent id="a_start"/>
+    <bpmn:exclusiveGateway id="a_xor" default="a_f_no"/>
+    <bpmn:userTask id="a_task" name="Alpha Task">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.return@1"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="a_end_ok"/>
+    <bpmn:endEvent id="a_end_no"/>
+    <bpmn:sequenceFlow id="a_f0" sourceRef="a_start" targetRef="a_xor"/>
+    <bpmn:sequenceFlow id="a_f_yes" sourceRef="a_xor" targetRef="a_task">
+      <bpmn:conditionExpression>alphaFlag = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="a_f_no" sourceRef="a_xor" targetRef="a_end_no"/>
+    <bpmn:sequenceFlow id="a_f_done" sourceRef="a_task" targetRef="a_end_ok"/>
+  </bpmn:process>
+  <bpmn:process id="proc_beta" name="Beta Process" isExecutable="true">
+    <bpmn:startEvent id="b_start"/>
+    <bpmn:exclusiveGateway id="b_xor" default="b_f_no"/>
+    <bpmn:userTask id="b_task" name="Beta Task">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.upper" formRef="library.return@1"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="b_end_ok"/>
+    <bpmn:endEvent id="b_end_no"/>
+    <bpmn:sequenceFlow id="b_f0" sourceRef="b_start" targetRef="b_xor"/>
+    <bpmn:sequenceFlow id="b_f_yes" sourceRef="b_xor" targetRef="b_task">
+      <bpmn:conditionExpression>betaOnlyVar &gt; 10</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="b_f_no" sourceRef="b_xor" targetRef="b_end_no"/>
+    <bpmn:sequenceFlow id="b_f_done" sourceRef="b_task" targetRef="b_end_ok"/>
+  </bpmn:process>
+  <bpmn:process id="proc_doc_only" name="Documentation Only" isExecutable="false">
+    <bpmn:startEvent id="d_start"/>
+    <bpmn:endEvent id="d_end"/>
+    <bpmn:sequenceFlow id="d_f0" sourceRef="d_start" targetRef="d_end"/>
+  </bpmn:process>
+</bpmn:definitions>`;
+
+const MULTI_EXEC_REVERSED_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpms="https://f4ah6o.github.io/bpms/ns"
+                  expressionLanguage="https://www.omg.org/spec/DMN/20191111/FEEL/"
+                  id="Defs_MultiExecRev">
+  <bpmn:process id="proc_beta" name="Beta Process" isExecutable="true">
+    <bpmn:startEvent id="b_start"/>
+    <bpmn:endEvent id="b_end"/>
+    <bpmn:sequenceFlow id="b_f0" sourceRef="b_start" targetRef="b_end"/>
+  </bpmn:process>
+  <bpmn:process id="proc_alpha" name="Alpha Process" isExecutable="true">
+    <bpmn:startEvent id="a_start"/>
+    <bpmn:userTask id="a_task" name="Alpha Task">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.return@1"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="a_end"/>
+    <bpmn:sequenceFlow id="a_f0" sourceRef="a_start" targetRef="a_task"/>
+    <bpmn:sequenceFlow id="a_f1" sourceRef="a_task" targetRef="a_end"/>
+  </bpmn:process>
+</bpmn:definitions>`;
+
+const DUPLICATE_PROCESS_ID_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="Defs_Dup">
+  <bpmn:process id="dup_proc" isExecutable="true">
+    <bpmn:startEvent id="s1"/><bpmn:endEvent id="e1"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="s1" targetRef="e1"/>
+  </bpmn:process>
+  <bpmn:process id="dup_proc" isExecutable="true">
+    <bpmn:startEvent id="s2"/><bpmn:endEvent id="e2"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="s2" targetRef="e2"/>
+  </bpmn:process>
+</bpmn:definitions>`;
+
+test("explicit multi-process selection, diagnostics, FEEL isolation, distinct versioning, reversed order, and backup restore", async () => {
+  const listed = listBpmnProcesses(MULTI_EXEC_XML);
+  assert.deepEqual(
+    listed.map((p) => [p.id, p.is_executable]),
+    [
+      ["proc_alpha", true],
+      ["proc_beta", true],
+      ["proc_doc_only", false],
+    ],
+  );
+
+  const store = new MemoryBpmsStore();
+  const runtime = new BpmsRuntime({ store, clock: () => 1_700_000_000_000 });
+
+  // 1. Multi-executable without processId -> clear ambiguous-process-selection diagnostic
+  const ambiguous = await runtime.deployDefinition({ xml: MULTI_EXEC_XML });
+  assert.equal(ambiguous.ok, false);
+  assert.ok(ambiguous.diagnostics.some((d) => d.code === "ambiguous-process-selection"));
+
+  // 2. Unknown processId -> unknown-process
+  const unknown = await runtime.deployDefinition({ xml: MULTI_EXEC_XML, processId: "proc_missing" });
+  assert.equal(unknown.ok, false);
+  assert.ok(unknown.diagnostics.some((d) => d.code === "unknown-process"));
+
+  // 3. Non-executable processId -> non-executable-process
+  const nonExec = await runtime.deployDefinition({ xml: MULTI_EXEC_XML, processId: "proc_doc_only" });
+  assert.equal(nonExec.ok, false);
+  assert.ok(nonExec.diagnostics.some((d) => d.code === "non-executable-process"));
+
+  // 4. Duplicate process ID -> duplicate-process-id
+  const dup = await runtime.deployDefinition({ xml: DUPLICATE_PROCESS_ID_XML, processId: "dup_proc" });
+  assert.equal(dup.ok, false);
+  assert.ok(dup.diagnostics.some((d) => d.code === "duplicate-process-id"));
+
+  // 5. Unsupported IR version rejected cleanly
+  assert.throws(
+    () => adaptCanonicalProcessIr({ ir_version: "bpmn.mbt/process-ir@99", processes: [] }),
+    (err) => err.code === "unsupported-ir-version",
+  );
+
+  // 6. Deploying BOTH executable processes from same XML yields distinct definitionVersionIds and never overwrites
+  const depAlpha = await runtime.deployDefinition({ xml: MULTI_EXEC_XML, processId: "proc_alpha" });
+  const depBeta = await runtime.deployDefinition({ xml: MULTI_EXEC_XML, processId: "proc_beta" });
+  assert.equal(depAlpha.ok, true);
+  assert.equal(depBeta.ok, true);
+  assert.notEqual(depAlpha.definition.definitionVersionId, depBeta.definition.definitionVersionId);
+  assert.equal(depAlpha.definition.xmlDigest, depBeta.definition.xmlDigest);
+  assert.equal(depAlpha.definition.processId, "proc_alpha");
+  assert.equal(depBeta.definition.processId, "proc_beta");
+  assert.equal((await store.listDefinitions()).length, 2);
+
+  // 7. Executing proc_alpha does NOT fail even though proc_beta references undefined `betaOnlyVar`
+  const startAlpha = await runtime.startInstance({
+    definitionVersionId: depAlpha.definition.definitionVersionId,
+    instanceId: "inst-alpha-1",
+    variables: { alphaFlag: true },
+  });
+  assert.equal(startAlpha.ok, true);
+  assert.equal(startAlpha.instance.work_items.length, 1);
+  assert.equal(startAlpha.instance.work_items[0].node_id, "a_task");
+
+  // 8. Reversed XML process order still selects requested process deterministically
+  const depRevAlpha = await runtime.prepareDefinitionRecord({
+    xml: MULTI_EXEC_REVERSED_XML,
+    processId: "proc_alpha",
+  });
+  assert.equal(depRevAlpha.ok, true);
+  assert.equal(depRevAlpha.definition.processId, "proc_alpha");
+  assert.ok(depRevAlpha.definition.ir.nodes.some((n) => n.id === "a_task"));
+
+  // 9. Legacy single-process XML without processId continues working
+  const singleDep = await runtime.deployDefinition({ xml: LIBRARY_RETURN_XML });
+  assert.equal(singleDep.ok, true);
+  assert.equal(singleDep.definition.processId, "library_return");
+
+  // 10. Backup export & restore preserves both multi-process definitions from same XML
+  const backup = await store.exportBackup();
+  const restoredStore = new MemoryBpmsStore();
+  const restored = await restoredStore.importBackup(backup);
+  assert.equal(restored.definitions, 3);
+  assert.equal(restored.instances, 1);
+  assert.ok(await restoredStore.getDefinition(depAlpha.definition.definitionVersionId));
+  assert.ok(await restoredStore.getDefinition(depBeta.definition.definitionVersionId));
 });
