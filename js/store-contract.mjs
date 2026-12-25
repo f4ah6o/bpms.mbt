@@ -33,11 +33,12 @@ export function extractDefinitionVersionSeq(definitions, metaRecords) {
   for (const rec of metaRecords ?? []) {
     if (!isPlainObject(rec)) continue;
     if (typeof rec.key !== "string" || !rec.key.startsWith(DEFINITION_VERSION_SEQ_PREFIX)) continue;
-    const processId =
-      typeof rec.processId === "string" && rec.processId.length > 0
-        ? rec.processId
-        : rec.key.slice(DEFINITION_VERSION_SEQ_PREFIX.length);
-    if (!processId) continue;
+    const keyProcessId = rec.key.slice(DEFINITION_VERSION_SEQ_PREFIX.length);
+    if (!keyProcessId) continue;
+    if (typeof rec.processId === "string" && rec.processId.length > 0 && rec.processId !== keyProcessId) {
+      continue;
+    }
+    const processId = keyProcessId;
     if (Number.isSafeInteger(rec.lastVersion) && rec.lastVersion >= 1) {
       const prev = maxByProcess.get(processId) ?? 0;
       if (rec.lastVersion > prev) maxByProcess.set(processId, rec.lastVersion);
@@ -260,7 +261,7 @@ export function allocateNextDefinitionRecord(existingDefinitions, seqRecord, pay
     if (typeof def?.definitionVersionId === "string") {
       takenIds.add(def.definitionVersionId);
     }
-    if (def?.processId === processId && Number.isInteger(def.version) && def.version > maxExisting) {
+    if (def?.processId === processId && Number.isSafeInteger(def.version) && def.version > maxExisting) {
       maxExisting = def.version;
     }
   }
@@ -948,6 +949,12 @@ export async function inspectBackupBundle(
         if (idMatch) {
           const idProc = idMatch[1];
           const idVer = Number(idMatch[2]);
+          if (!Number.isSafeInteger(idVer) || idVer < 1) {
+            errors.push(
+              `definitions[${i}] (${id}) has out-of-range or invalid ID version v${idMatch[2]}`,
+            );
+            continue;
+          }
           if (typeof normalized.processId === "string" && normalized.processId.length > 0 && normalized.processId !== idProc) {
             errors.push(
               `definitions[${i}] (${id}) processId "${normalized.processId}" does not match ID prefix "${idProc}"`,
@@ -1327,7 +1334,7 @@ export class MemoryBpmsStore {
     return record;
   }
 
-  async _readActiveSnapshot() {
+  _readActiveSnapshotSync() {
     const definitions = Array.from(this.definitions.values()).map((x) => structuredClone(x));
     const definitionVersionSeq = extractDefinitionVersionSeq(definitions, Array.from(this.meta.values()));
     return {
@@ -1339,6 +1346,10 @@ export class MemoryBpmsStore {
       journal: Array.from(this.journal.values()).map((x) => structuredClone(x)),
       definitionVersionSeq,
     };
+  }
+
+  async _readActiveSnapshot() {
+    return this._readActiveSnapshotSync();
   }
 
   async runMigration({ initialDefinition = null, testLegacyDigests = undefined } = {}) {
@@ -1585,8 +1596,8 @@ export class MemoryBpmsStore {
         throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
       }
 
-      // Re-verify live snapshot synchronously after async SHA-256 inspection to prevent TOCTOU races
-      const liveSnapshot = await this._readActiveSnapshot();
+      // Re-verify live snapshot synchronously (zero awaits before mutation) to prevent TOCTOU races
+      const liveSnapshot = this._readActiveSnapshotSync();
       if (computeSnapshotFingerprint(liveSnapshot) !== expectedFingerprint) {
         continue;
       }

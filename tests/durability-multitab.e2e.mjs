@@ -378,6 +378,16 @@ async function runMultiTabRaceTest(repoUrl) {
     // Race 4 (Round 4): 2 tabs concurrently submit colliding receipt pairs ("a::b","c") vs ("a","b::c")
     // and verify post-restore replay + definitionVersionSeq preservation in a fresh IndexedDB
     const r4BrowserCheck = await (async () => {
+      const keepDefId =
+        depTabA.definition.version < depTabB.definition.version
+          ? depTabA.definition.definitionVersionId
+          : depTabB.definition.definitionVersionId;
+      const delDefId =
+        depTabA.definition.version > depTabB.definition.version
+          ? depTabA.definition.definitionVersionId
+          : depTabB.definition.definitionVersionId;
+      assert.notEqual(keepDefId, delDefId);
+
       const [colA, colB] = await Promise.all([
         tabA.evaluate(
           ({ defId }) =>
@@ -388,7 +398,7 @@ async function runMultiTabRaceTest(repoUrl) {
               actor: "tab-a",
               variables: { side: "A" },
             }),
-          { defId: depTabA.definition.definitionVersionId },
+          { defId: keepDefId },
         ),
         tabB.evaluate(
           ({ defId }) =>
@@ -399,7 +409,7 @@ async function runMultiTabRaceTest(repoUrl) {
               actor: "tab-b",
               variables: { side: "B" },
             }),
-          { defId: depTabA.definition.definitionVersionId },
+          { defId: keepDefId },
         ),
       ]);
       assert.equal(colA.ok, true, "Tab A colliding pair ('a::b','c') should succeed");
@@ -448,11 +458,8 @@ async function runMultiTabRaceTest(repoUrl) {
           };
         },
         {
-          delDefId:
-            depTabA.definition.version > depTabB.definition.version
-              ? depTabA.definition.definitionVersionId
-              : depTabB.definition.definitionVersionId,
-          keepDefId: depTabA.definition.definitionVersionId,
+          delDefId,
+          keepDefId,
           restoreDbName: `${dbName}_restored`,
         },
       );
