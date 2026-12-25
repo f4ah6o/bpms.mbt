@@ -58,6 +58,7 @@ export class IndexedDbBpmsStore {
     this.onVersionChange = onVersionChange;
     this.dbPromise = null;
     this.channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null;
+    this.channel?.unref?.();
   }
 
   open() {
@@ -208,6 +209,7 @@ export class IndexedDbBpmsStore {
 
   async _readActiveSnapshot(db) {
     const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const done = txDone(tx);
     const [definitions, instances, workItems, timers, receipts, journal] = await Promise.all([
       reqPromise(tx.objectStore("definitions").getAll()),
       reqPromise(tx.objectStore("instances").getAll()),
@@ -216,15 +218,16 @@ export class IndexedDbBpmsStore {
       reqPromise(tx.objectStore("receipts").getAll()),
       reqPromise(tx.objectStore("journal").getAll()),
     ]);
-    await txDone(tx);
+    await done;
     return { definitions, instances, workItems, timers, receipts, journal };
   }
 
   async getMeta(key) {
     const db = await this.open();
     const tx = db.transaction(["meta"], "readonly");
+    const done = txDone(tx);
     const rec = await reqPromise(tx.objectStore("meta").get(key));
-    await txDone(tx);
+    await done;
     return rec ?? null;
   }
 
@@ -283,6 +286,7 @@ export class IndexedDbBpmsStore {
 
       // Phase 2: single atomic readwrite transaction across all 8 stores
       const tx = db.transaction(ALL_STORES, "readwrite");
+      const done = txDone(tx);
       const metaStore = tx.objectStore("meta");
       const defStore = tx.objectStore("definitions");
       const instStore = tx.objectStore("instances");
@@ -294,7 +298,7 @@ export class IndexedDbBpmsStore {
 
       const currentMeta = await reqPromise(metaStore.get(MIGRATION_META_KEY));
       if (currentMeta?.status === "completed") {
-        await txDone(tx);
+        await done;
         return {
           migrated: false,
           alreadyCompleted: true,
@@ -321,7 +325,7 @@ export class IndexedDbBpmsStore {
       if (liveFingerprint !== expectedFingerprint) {
         tx.abort();
         try {
-          await txDone(tx);
+          await done;
         } catch {
           // Expected abort on concurrent change; retry
         }
@@ -371,7 +375,7 @@ export class IndexedDbBpmsStore {
         beforeCommitHook(tx);
       }
 
-      await txDone(tx);
+      await done;
       this.notify("migration-completed", {
         archivedDefinitions: classification.archivedCounts.definitions,
         archivedInstances: classification.archivedCounts.instances,
@@ -395,26 +399,29 @@ export class IndexedDbBpmsStore {
   async getArchivedSummary() {
     const db = await this.open();
     const tx = db.transaction(["archivedLegacy"], "readonly");
+    const done = txDone(tx);
     const entries = await reqPromise(tx.objectStore("archivedLegacy").getAll());
-    await txDone(tx);
+    await done;
     return summarizeArchivedEntries(entries);
   }
 
   async exportArchivedLegacy() {
     const db = await this.open();
     const tx = db.transaction(["archivedLegacy"], "readonly");
+    const done = txDone(tx);
     const entries = await reqPromise(tx.objectStore("archivedLegacy").getAll());
-    await txDone(tx);
+    await done;
     return buildLegacyArchiveExport(entries);
   }
 
   async purgeArchivedLegacy() {
     const db = await this.open();
     const tx = db.transaction(["archivedLegacy"], "readwrite");
+    const done = txDone(tx);
     const store = tx.objectStore("archivedLegacy");
     const keys = await reqPromise(store.getAllKeys());
     store.clear();
-    await txDone(tx);
+    await done;
     this.notify("archive-purged", { count: keys.length });
     return { purged: keys.length };
   }
@@ -422,8 +429,9 @@ export class IndexedDbBpmsStore {
   async putDefinition(defRecord) {
     const db = await this.open();
     const tx = db.transaction(["definitions"], "readwrite");
+    const done = txDone(tx);
     tx.objectStore("definitions").put(defRecord);
-    await txDone(tx);
+    await done;
     this.notify("definition-deployed", { definitionVersionId: defRecord.definitionVersionId });
     return defRecord;
   }
@@ -437,8 +445,9 @@ export class IndexedDbBpmsStore {
   async deleteDefinition(definitionVersionId) {
     const db = await this.open();
     const tx = db.transaction(["definitions"], "readwrite");
+    const done = txDone(tx);
     tx.objectStore("definitions").delete(definitionVersionId);
-    await txDone(tx);
+    await done;
     this.notify("definition-deleted", { definitionVersionId });
   }
 
@@ -498,6 +507,7 @@ export class IndexedDbBpmsStore {
     const db = await this.open();
     const receiptKey = `${instanceId}::${commandId}`;
     const tx = db.transaction(["instances", "workItems", "timers", "receipts", "journal"], "readwrite");
+    const done = txDone(tx);
     const instStore = tx.objectStore("instances");
     const workStore = tx.objectStore("workItems");
     const timerStore = tx.objectStore("timers");
@@ -506,7 +516,7 @@ export class IndexedDbBpmsStore {
 
     const existingReceipt = await reqPromise(receiptStore.get(receiptKey));
     if (existingReceipt) {
-      await txDone(tx);
+      await done;
       if (existingReceipt.payloadHash !== payloadHash) {
         return {
           ok: false,
@@ -522,7 +532,7 @@ export class IndexedDbBpmsStore {
     if (actualRev !== expectedRevision) {
       tx.abort();
       try {
-        await txDone(tx);
+        await done;
       } catch {
         // Expected abort on optimistic concurrency conflict
       }
@@ -563,7 +573,7 @@ export class IndexedDbBpmsStore {
       response,
     });
 
-    await txDone(tx);
+    await done;
     this.notify("instance-updated", { instanceId, revision: nextInstance.revision });
     return { ok: true, replayed: false, response };
   }
@@ -574,13 +584,14 @@ export class IndexedDbBpmsStore {
   async exportBackup() {
     const db = await this.open();
     const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const done = txDone(tx);
     const [definitions, instances, receipts, journal] = await Promise.all([
       reqPromise(tx.objectStore("definitions").getAll()),
       reqPromise(tx.objectStore("instances").getAll()),
       reqPromise(tx.objectStore("receipts").getAll()),
       reqPromise(tx.objectStore("journal").getAll()),
     ]);
-    await txDone(tx);
+    await done;
     return {
       format: BACKUP_FORMAT,
       exportedAtMs: Date.now(),
@@ -595,8 +606,9 @@ export class IndexedDbBpmsStore {
     const db = await this.open();
     const currentSnapshot = await this._readActiveSnapshot(db);
     const tx = db.transaction(["archivedLegacy"], "readonly");
+    const done = txDone(tx);
     const archivedKeys = await reqPromise(tx.objectStore("archivedLegacy").getAllKeys());
-    await txDone(tx);
+    await done;
     return inspectBackupBundle(bundle, currentSnapshot, {
       currentArchivedKeys: new Set(archivedKeys),
       testLegacyDigests: options.testLegacyDigests,
@@ -616,6 +628,7 @@ export class IndexedDbBpmsStore {
     const db = await this.open();
     const { activeUpserts, archiveEntries } = inspection.plan;
     const tx = db.transaction(ALL_STORES, "readwrite");
+    const done = txDone(tx);
 
     for (const def of activeUpserts.definitions) {
       tx.objectStore("definitions").put(def);
@@ -639,7 +652,7 @@ export class IndexedDbBpmsStore {
       tx.objectStore("archivedLegacy").put(entry);
     }
 
-    await txDone(tx);
+    await done;
     this.notify("backup-imported", {
       definitions: inspection.counts.definitions,
       instances: inspection.counts.instances,
@@ -663,8 +676,9 @@ export class IndexedDbBpmsStore {
   async clearAll() {
     const db = await this.open();
     const tx = db.transaction(ALL_STORES, "readwrite");
+    const done = txDone(tx);
     for (const name of ALL_STORES) tx.objectStore(name).clear();
-    await txDone(tx);
+    await done;
     this.notify("cleared", {});
   }
 }

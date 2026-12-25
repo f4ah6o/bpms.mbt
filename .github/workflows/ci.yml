@@ -12,6 +12,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,15 +45,18 @@ jobs:
           npm run build:core
 
       - name: Install npm dependencies
+        id: npm_install
         run: |
           if [ -f package-lock.json ]; then
+            echo "bootstrapped=false" >> "$GITHUB_OUTPUT"
             npm ci
           else
+            echo "bootstrapped=true" >> "$GITHUB_OUTPUT"
             npm install
           fi
 
       - name: Upload generated package-lock.json when bootstrapping
-        if: hashFiles('package-lock.json') == ''
+        if: steps.npm_install.outputs.bootstrapped == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: generated-lockfile
