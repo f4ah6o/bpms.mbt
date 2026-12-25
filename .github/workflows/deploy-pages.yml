@@ -1,0 +1,70 @@
+name: Build Pages Deploy Branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Working branch to push built site/dist for PR into gh-pages"
+        required: true
+        default: "gemini/gh-pages-deploy"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify target repository metadata
+        run: |
+          test "${{ github.repository }}" = "f4ah6o/bpms.mbt"
+          test "${{ github.repository_id }}" = "1511037701"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install pinned MoonBit toolchain
+        run: |
+          node scripts/install-toolchain.mjs
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Build MoonBit core and static site
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          moon update
+          npm ci
+          npm run build:core
+          npm run build:site
+          test -f site/dist/index.html
+          test -f site/dist/.nojekyll
+          test -f site/dist/version.json
+          cat site/dist/version.json
+
+      - name: Prepare target branch from gh-pages and push clean site/dist
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          STAGE=$(mktemp -d)
+          cp -a site/dist/. "$STAGE/"
+          git fetch origin gh-pages
+          git checkout -B "$TARGET_BRANCH" origin/gh-pages
+          git rm -rf --ignore-unmatch .
+          cp -a "$STAGE/." .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to deploy."
+          else
+            git commit -m "Deploy public library BPMS static site from ${SOURCE_SHA}"
+          fi
+          git push --force-with-lease origin "HEAD:refs/heads/${TARGET_BRANCH}"

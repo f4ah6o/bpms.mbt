@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:bpms="urn:f4ah6o:bpms:1"
+  id="Definitions_library_return"
+  targetNamespace="urn:f4ah6o:bpms:library">
+
+  <bpmn:process id="library_return" name="返却受付" isExecutable="true">
+    <bpmn:startEvent id="start" name="開始">
+      <bpmn:outgoing>f_start_confirm</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:userTask id="confirmReturn" name="返却確認">
+      <bpmn:extensionElements>
+        <bpms:work candidateRole="library.counter" formRef="library.return@1" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_start_confirm</bpmn:incoming>
+      <bpmn:outgoing>f_confirm_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="end" name="返却完了">
+      <bpmn:incoming>f_confirm_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="f_start_confirm" sourceRef="start" targetRef="confirmReturn" />
+    <bpmn:sequenceFlow id="f_confirm_end" sourceRef="confirmReturn" targetRef="end" />
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_library_return">
+    <bpmndi:BPMNPlane id="BPMNPlane_library_return" bpmnElement="library_return">
+      <bpmndi:BPMNShape id="Shape_ret_start" bpmnElement="start">
+        <dc:Bounds x="100" y="122" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="103" y="166" width="30" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_confirmReturn" bpmnElement="confirmReturn">
+        <dc:Bounds x="200" y="100" width="130" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_ret_end" bpmnElement="end">
+        <dc:Bounds x="400" y="122" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="388" y="166" width="60" height="16" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="Edge_f_start_confirm" bpmnElement="f_start_confirm">
+        <di:waypoint x="136" y="140" />
+        <di:waypoint x="200" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_f_confirm_end" bpmnElement="f_confirm_end">
+        <di:waypoint x="330" y="140" />
+        <di:waypoint x="400" y="140" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
