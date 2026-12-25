@@ -13,8 +13,8 @@ import {
   BACKUP_FORMAT,
   DB_SCHEMA_VERSION,
   MIGRATION_META_KEY,
-  PAYLOAD_HASH_VERSION,
   PRODUCTION_CHANNEL_NAME,
+  detectPayloadHashVersion,
   matchesReceiptPayloadHash,
   PRODUCTION_DB_NAME,
   QUARANTINE_REASON,
@@ -584,7 +584,7 @@ export class IndexedDbBpmsStore {
       instanceId,
       commandId,
       payloadHash,
-      hashVersion: PAYLOAD_HASH_VERSION,
+      hashVersion: detectPayloadHashVersion(payloadHash),
       state: "completed",
       response,
     });

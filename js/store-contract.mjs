@@ -114,6 +114,14 @@ export async function hashCommandPayload(value) {
   return `${PAYLOAD_HASH_VERSION}:${digest}`;
 }
 
+export function detectPayloadHashVersion(hash) {
+  if (isLegacyPayloadHash(hash)) return "fnv1a-32";
+  if (typeof hash === "string" && hash.startsWith(`${PAYLOAD_HASH_VERSION}:`)) {
+    return PAYLOAD_HASH_VERSION;
+  }
+  return null;
+}
+
 /**
  * Compares a persisted receipt hash against an incoming command's SHA-256 hash,
  * falling back to legacy 32-bit FNV-1a comparison ONLY when the persisted receipt
@@ -990,7 +998,7 @@ export class MemoryBpmsStore {
       instanceId,
       commandId,
       payloadHash,
-      hashVersion: PAYLOAD_HASH_VERSION,
+      hashVersion: detectPayloadHashVersion(payloadHash),
       state: "completed",
       response: structuredClone(response),
     });

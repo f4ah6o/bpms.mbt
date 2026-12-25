@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   BpmsRuntime,
   IndexedDbBpmsStore,
-  LIBRARY_RESERVATION_XML,
+  LIBRARY_BATCH_RESERVATION_XML,
   LIBRARY_RETURN_XML,
   MemoryBpmsStore,
   PAYLOAD_HASH_VERSION,
@@ -144,7 +144,7 @@ for (const [label, makeStore] of [
     const runtimeA = new BpmsRuntime({ store, clock: () => now });
     const runtimeB = new BpmsRuntime({ store, clock: () => now });
 
-    const deployed = await runtimeA.deployDefinition(LIBRARY_RESERVATION_XML);
+    const deployed = await runtimeA.deployDefinition(LIBRARY_BATCH_RESERVATION_XML);
     assert.equal(deployed.ok, true);
 
     const started = await runtimeA.startInstance({
@@ -265,7 +265,7 @@ for (const [label, makeStore] of [
     assert.equal(tickC.fired.length, 0);
 
     // Journal revisions are strictly monotonic with zero duplicates
-    const journal = await store.listJournal("case-conc-1");
+    const journal = await store.getJournal("case-conc-1");
     const revisions = journal.map((j) => j.revision);
     assert.equal(new Set(revisions).size, revisions.length);
   });
