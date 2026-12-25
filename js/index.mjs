@@ -14,6 +14,8 @@ export {
   SELFTEST_CHANNEL_NAME,
   SELFTEST_DB_NAME,
   PAYLOAD_HASH_VERSION,
+  allocateNextDefinitionRecord,
+  extractDefinitionVersionSeq,
   hashCommandPayload,
   hashPayload,
   inspectBackupBundle,

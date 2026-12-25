@@ -31,6 +31,7 @@ import {
   computeSnapshotFingerprint,
   createEmptyCounts,
   createStructuredError,
+  extractDefinitionVersionSeq,
   inspectBackupBundle,
   makeDefinitionSeqKey,
   resolveInitialLibraryDeployment,
@@ -283,18 +284,20 @@ export class IndexedDbBpmsStore {
   }
 
   async _readActiveSnapshot(db) {
-    const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const tx = db.transaction([...ACTIVE_STORES, "meta"], "readonly");
     const done = txDone(tx);
-    const [definitions, instances, workItems, timers, receipts, journal] = await Promise.all([
+    const [definitions, instances, workItems, timers, receipts, journal, metaRecords] = await Promise.all([
       reqPromise(tx.objectStore("definitions").getAll()),
       reqPromise(tx.objectStore("instances").getAll()),
       reqPromise(tx.objectStore("workItems").getAll()),
       reqPromise(tx.objectStore("timers").getAll()),
       reqPromise(tx.objectStore("receipts").getAll()),
       reqPromise(tx.objectStore("journal").getAll()),
+      reqPromise(tx.objectStore("meta").getAll()),
     ]);
     await done;
-    return { definitions, instances, workItems, timers, receipts, journal };
+    const definitionVersionSeq = extractDefinitionVersionSeq(definitions, metaRecords);
+    return { definitions, instances, workItems, timers, receipts, journal, definitionVersionSeq };
   }
 
   async getMeta(key) {
@@ -384,13 +387,14 @@ export class IndexedDbBpmsStore {
       }
 
       // Re-verify live snapshot matches Phase 1 before mutating
-      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal] = await Promise.all([
+      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal, liveMeta] = await Promise.all([
         reqPromise(defStore.getAll()),
         reqPromise(instStore.getAll()),
         reqPromise(workStore.getAll()),
         reqPromise(timerStore.getAll()),
         reqPromise(receiptStore.getAll()),
         reqPromise(journalStore.getAll()),
+        reqPromise(metaStore.getAll()),
       ]);
       const liveFingerprint = computeSnapshotFingerprint({
         definitions: liveDefs,
@@ -399,6 +403,7 @@ export class IndexedDbBpmsStore {
         timers: liveTimers,
         receipts: liveReceipts,
         journal: liveJournal,
+        definitionVersionSeq: extractDefinitionVersionSeq(liveDefs, liveMeta),
       });
 
       if (liveFingerprint !== expectedFingerprint) {
@@ -775,19 +780,22 @@ export class IndexedDbBpmsStore {
   }
 
   /**
-   * Exports active stores only (excludes `archivedLegacy` and `meta`).
+   * Exports active stores plus per-process `definitionVersionSeq` high-water marks
+   * inside a single readonly transaction (excludes `archivedLegacy` and unrelated `meta`).
    */
   async exportBackup() {
     const db = await this.open();
-    const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const tx = db.transaction(["definitions", "instances", "receipts", "journal", "meta"], "readonly");
     const done = txDone(tx);
-    const [definitions, instances, receipts, journal] = await Promise.all([
+    const [definitions, instances, receipts, journal, metaRecords] = await Promise.all([
       reqPromise(tx.objectStore("definitions").getAll()),
       reqPromise(tx.objectStore("instances").getAll()),
       reqPromise(tx.objectStore("receipts").getAll()),
       reqPromise(tx.objectStore("journal").getAll()),
+      reqPromise(tx.objectStore("meta").getAll()),
     ]);
     await done;
+    const definitionVersionSeq = extractDefinitionVersionSeq(definitions, metaRecords);
     return {
       format: BACKUP_FORMAT,
       exportedAtMs: Date.now(),
@@ -795,6 +803,7 @@ export class IndexedDbBpmsStore {
       instances,
       receipts,
       journal,
+      definitionVersionSeq,
     };
   }
 
@@ -837,7 +846,7 @@ export class IndexedDbBpmsStore {
         throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
       }
 
-      const { activeUpserts, archiveEntries } = inspection.plan;
+      const { activeUpserts, archiveEntries, definitionVersionSeq = [] } = inspection.plan;
       const tx = db.transaction(ALL_STORES, "readwrite");
       const done = txDone(tx);
       const defStore = tx.objectStore("definitions");
@@ -846,15 +855,17 @@ export class IndexedDbBpmsStore {
       const timerStore = tx.objectStore("timers");
       const receiptStore = tx.objectStore("receipts");
       const journalStore = tx.objectStore("journal");
+      const metaStore = tx.objectStore("meta");
       const archiveStore = tx.objectStore("archivedLegacy");
 
-      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal] = await Promise.all([
+      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal, liveMeta] = await Promise.all([
         reqPromise(defStore.getAll()),
         reqPromise(instStore.getAll()),
         reqPromise(workStore.getAll()),
         reqPromise(timerStore.getAll()),
         reqPromise(receiptStore.getAll()),
         reqPromise(journalStore.getAll()),
+        reqPromise(metaStore.getAll()),
       ]);
       const liveFingerprint = computeSnapshotFingerprint({
         definitions: liveDefs,
@@ -863,6 +874,7 @@ export class IndexedDbBpmsStore {
         timers: liveTimers,
         receipts: liveReceipts,
         journal: liveJournal,
+        definitionVersionSeq: extractDefinitionVersionSeq(liveDefs, liveMeta),
       });
 
       if (liveFingerprint !== expectedFingerprint) {
@@ -875,25 +887,38 @@ export class IndexedDbBpmsStore {
         continue;
       }
 
-      const metaStore = tx.objectStore("meta");
+      const nowMs = Date.now();
       const maxVersionByProcess = new Map();
       for (const def of activeUpserts.definitions) {
         defStore.put(def);
-        if (def?.processId && Number.isInteger(def.version) && def.version > 0) {
+        if (def?.processId && Number.isSafeInteger(def.version) && def.version > 0) {
           const prevMax = maxVersionByProcess.get(def.processId) ?? 0;
           if (def.version > prevMax) maxVersionByProcess.set(def.processId, def.version);
+        }
+      }
+      for (const seqEntry of definitionVersionSeq) {
+        if (seqEntry?.processId && Number.isSafeInteger(seqEntry.lastVersion) && seqEntry.lastVersion > 0) {
+          const prevMax = maxVersionByProcess.get(seqEntry.processId) ?? 0;
+          if (seqEntry.lastVersion > prevMax) maxVersionByProcess.set(seqEntry.processId, seqEntry.lastVersion);
         }
       }
       for (const [procId, maxVer] of maxVersionByProcess.entries()) {
         const seqKey = makeDefinitionSeqKey(procId);
         const curSeq = await reqPromise(metaStore.get(seqKey));
-        const prev = Number.isInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
-        if (maxVer > prev) {
+        const prev = Number.isSafeInteger(curSeq?.lastVersion) ? curSeq.lastVersion : 0;
+        let liveDefMax = 0;
+        for (const d of liveDefs) {
+          if (d?.processId === procId && Number.isSafeInteger(d.version) && d.version > liveDefMax) {
+            liveDefMax = d.version;
+          }
+        }
+        const mergedMax = Math.max(prev, liveDefMax, maxVer);
+        if (mergedMax > prev) {
           metaStore.put({
             key: seqKey,
             processId: procId,
-            lastVersion: maxVer,
-            updatedAtMs: Date.now(),
+            lastVersion: mergedMax,
+            updatedAtMs: nowMs,
           });
         }
       }

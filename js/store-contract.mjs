@@ -23,6 +23,44 @@ export function makeDefinitionSeqKey(processId) {
 }
 
 /**
+ * Extracts per-process definition version high-water marks strictly from
+ * `def_version_seq::*` meta entries and active definitions (never exporting
+ * unrelated internal `meta` keys). Preserves counters even when 0 definitions
+ * remain for a process.
+ */
+export function extractDefinitionVersionSeq(definitions, metaRecords) {
+  const maxByProcess = new Map();
+  for (const rec of metaRecords ?? []) {
+    if (!isPlainObject(rec)) continue;
+    if (typeof rec.key !== "string" || !rec.key.startsWith(DEFINITION_VERSION_SEQ_PREFIX)) continue;
+    const processId =
+      typeof rec.processId === "string" && rec.processId.length > 0
+        ? rec.processId
+        : rec.key.slice(DEFINITION_VERSION_SEQ_PREFIX.length);
+    if (!processId) continue;
+    if (Number.isSafeInteger(rec.lastVersion) && rec.lastVersion >= 1) {
+      const prev = maxByProcess.get(processId) ?? 0;
+      if (rec.lastVersion > prev) maxByProcess.set(processId, rec.lastVersion);
+    }
+  }
+  for (const def of definitions ?? []) {
+    if (!isPlainObject(def)) continue;
+    if (
+      typeof def.processId === "string" &&
+      def.processId.length > 0 &&
+      Number.isSafeInteger(def.version) &&
+      def.version >= 1
+    ) {
+      const prev = maxByProcess.get(def.processId) ?? 0;
+      if (def.version > prev) maxByProcess.set(def.processId, def.version);
+    }
+  }
+  return Array.from(maxByProcess.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([processId, lastVersion]) => ({ processId, lastVersion }));
+}
+
+/**
  * Unambiguously encodes a `(instanceId, commandId)` pair as a JSON 2-string array.
  * Rejects non-string or empty IDs rather than silently producing ambiguous keys.
  */
@@ -227,11 +265,26 @@ export function allocateNextDefinitionRecord(existingDefinitions, seqRecord, pay
     }
   }
   const seqLast =
-    Number.isInteger(seqRecord?.lastVersion) && seqRecord.lastVersion > 0 ? seqRecord.lastVersion : 0;
-  let versionNumber = Math.max(maxExisting, seqLast) + 1;
+    Number.isSafeInteger(seqRecord?.lastVersion) && seqRecord.lastVersion > 0 ? seqRecord.lastVersion : 0;
+  const baseMax = Math.max(maxExisting, seqLast);
+  if (baseMax >= Number.MAX_SAFE_INTEGER) {
+    throw createStructuredError(
+      "definition-version-overflow",
+      `Definition version counter for process "${processId}" reached Number.MAX_SAFE_INTEGER`,
+      { processId, currentMax: baseMax },
+    );
+  }
+  let versionNumber = baseMax + 1;
   const digestPrefix = String(xmlDigest ?? "").slice(0, 8);
   let definitionVersionId = `${processId}@v${versionNumber}-${digestPrefix}`;
   while (takenIds.has(definitionVersionId)) {
+    if (versionNumber >= Number.MAX_SAFE_INTEGER) {
+      throw createStructuredError(
+        "definition-version-overflow",
+        `Definition version counter for process "${processId}" overflowed Number.MAX_SAFE_INTEGER`,
+        { processId, currentMax: versionNumber },
+      );
+    }
     versionNumber += 1;
     definitionVersionId = `${processId}@v${versionNumber}-${digestPrefix}`;
   }
@@ -469,7 +522,10 @@ export function computeSnapshotFingerprint(snapshot) {
   const journalKeys = (snapshot.journal ?? [])
     .map((j) => j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`)
     .sort();
-  return hashPayload({ defIds, insts, workKeys, timerKeys, receiptKeys, journalKeys });
+  const defSeqKeys = (snapshot.definitionVersionSeq ?? [])
+    .map((s) => `${s.processId}:${s.lastVersion}`)
+    .sort();
+  return hashPayload({ defIds, insts, workKeys, timerKeys, receiptKeys, journalKeys, defSeqKeys });
 }
 
 /**
@@ -771,9 +827,35 @@ export async function inspectBackupBundle(
       errors.push(`Missing or invalid required array "${field}"`);
     }
   }
-  for (const optionalField of ["workItems", "timers"]) {
+  for (const optionalField of ["workItems", "timers", "definitionVersionSeq"]) {
     if (bundle[optionalField] !== undefined && !Array.isArray(bundle[optionalField])) {
       errors.push(`Invalid optional array "${optionalField}"`);
+    }
+  }
+
+  const validatedSeqByProcess = new Map();
+  if (Array.isArray(bundle.definitionVersionSeq)) {
+    for (let i = 0; i < bundle.definitionVersionSeq.length; i += 1) {
+      const entry = bundle.definitionVersionSeq[i];
+      if (!isPlainObject(entry)) {
+        errors.push(`definitionVersionSeq[${i}] must be a plain object`);
+        continue;
+      }
+      if (typeof entry.processId !== "string" || entry.processId.length === 0) {
+        errors.push(`definitionVersionSeq[${i}] must have a non-empty string "processId"`);
+        continue;
+      }
+      if (!Number.isSafeInteger(entry.lastVersion) || entry.lastVersion < 1) {
+        errors.push(
+          `definitionVersionSeq[${i}] (${entry.processId}) must have a safe positive integer "lastVersion"`,
+        );
+        continue;
+      }
+      if (validatedSeqByProcess.has(entry.processId)) {
+        errors.push(`Duplicate definitionVersionSeq entry for process "${entry.processId}"`);
+        continue;
+      }
+      validatedSeqByProcess.set(entry.processId, entry.lastVersion);
     }
   }
 
@@ -854,6 +936,31 @@ export async function inspectBackupBundle(
       if (storeName === "definitions" && typeof normalized.xml !== "string") {
         errors.push(`definitions[${i}] (${id}) is missing string "xml"`);
         continue;
+      }
+      if (storeName === "definitions") {
+        if (normalized.version !== undefined) {
+          if (!Number.isSafeInteger(normalized.version) || normalized.version < 1) {
+            errors.push(`definitions[${i}] (${id}) has invalid "version" (must be a safe positive integer)`);
+            continue;
+          }
+        }
+        const idMatch = /^(.+)@v(\d+)-[0-9a-f]+$/i.exec(id);
+        if (idMatch) {
+          const idProc = idMatch[1];
+          const idVer = Number(idMatch[2]);
+          if (typeof normalized.processId === "string" && normalized.processId.length > 0 && normalized.processId !== idProc) {
+            errors.push(
+              `definitions[${i}] (${id}) processId "${normalized.processId}" does not match ID prefix "${idProc}"`,
+            );
+            continue;
+          }
+          if (normalized.version !== undefined && normalized.version !== idVer) {
+            errors.push(
+              `definitions[${i}] (${id}) version ${normalized.version} does not match ID version v${idVer}`,
+            );
+            continue;
+          }
+        }
       }
       if (storeName === "instances" && typeof normalized.definition_version_id !== "string") {
         errors.push(`instances[${i}] (${id}) is missing string "definition_version_id"`);
@@ -1003,6 +1110,22 @@ export async function inspectBackupBundle(
     legacyArchiveCounts[entry.store] += 1;
   }
 
+  const mergedSeqByProcess = new Map(validatedSeqByProcess);
+  for (const def of classification.activeRecords.definitions) {
+    if (
+      typeof def?.processId === "string" &&
+      def.processId.length > 0 &&
+      Number.isSafeInteger(def.version) &&
+      def.version >= 1
+    ) {
+      const prev = mergedSeqByProcess.get(def.processId) ?? 0;
+      if (def.version > prev) mergedSeqByProcess.set(def.processId, def.version);
+    }
+  }
+  const definitionVersionSeqPlan = Array.from(mergedSeqByProcess.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([processId, lastVersion]) => ({ processId, lastVersion }));
+
   return {
     ok: true,
     format: bundle.format,
@@ -1017,6 +1140,7 @@ export async function inspectBackupBundle(
     plan: {
       activeUpserts,
       archiveEntries,
+      definitionVersionSeq: definitionVersionSeqPlan,
       quarantinedDefIds: [...classification.quarantinedDefIds],
       quarantinedInstanceIds: [...classification.quarantinedInstanceIds],
     },
@@ -1049,12 +1173,12 @@ export class MemoryBpmsStore {
   }
 
   _raiseDefinitionSeq(processId, version, nowMs = Date.now()) {
-    if (typeof processId !== "string" || !processId || !Number.isInteger(version) || version <= 0) {
+    if (typeof processId !== "string" || !processId || !Number.isSafeInteger(version) || version <= 0) {
       return;
     }
     const seqKey = makeDefinitionSeqKey(processId);
     const existing = this.meta.get(seqKey);
-    const prev = Number.isInteger(existing?.lastVersion) ? existing.lastVersion : 0;
+    const prev = Number.isSafeInteger(existing?.lastVersion) ? existing.lastVersion : 0;
     if (version > prev) {
       this.meta.set(seqKey, {
         key: seqKey,
@@ -1204,13 +1328,16 @@ export class MemoryBpmsStore {
   }
 
   async _readActiveSnapshot() {
+    const definitions = Array.from(this.definitions.values()).map((x) => structuredClone(x));
+    const definitionVersionSeq = extractDefinitionVersionSeq(definitions, Array.from(this.meta.values()));
     return {
-      definitions: Array.from(this.definitions.values()).map((x) => structuredClone(x)),
+      definitions,
       instances: Array.from(this.instances.values()).map((x) => structuredClone(x)),
       workItems: Array.from(this.workItems.values()).map((x) => structuredClone(x)),
       timers: Array.from(this.timers.values()).map((x) => structuredClone(x)),
       receipts: Array.from(this.receipts.values()).map((x) => structuredClone(x)),
       journal: Array.from(this.journal.values()).map((x) => structuredClone(x)),
+      definitionVersionSeq,
     };
   }
 
@@ -1409,13 +1536,28 @@ export class MemoryBpmsStore {
   }
 
   async exportBackup() {
+    // Capture all stores + per-process definition version high-water marks synchronously
+    // (zero awaits between reads) so concurrent deploy/delete calls cannot interleave.
+    const definitions = Array.from(this.definitions.values())
+      .map((d) => structuredClone(d))
+      .sort((a, b) => (b.deployedAtMs ?? 0) - (a.deployedAtMs ?? 0));
+    const instances = Array.from(this.instances.values())
+      .map((i) => structuredClone(i))
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+    const journal = Array.from(this.journal.values()).map((j) => structuredClone(j));
+    const receipts = Array.from(this.receipts.values()).map((r) => structuredClone(r));
+    const definitionVersionSeq = extractDefinitionVersionSeq(
+      definitions,
+      Array.from(this.meta.values()),
+    );
     return {
       format: BACKUP_FORMAT,
       exportedAtMs: Date.now(),
-      definitions: await this.listDefinitions(),
-      instances: await this.listInstances(),
-      journal: Array.from(this.journal.values()).map((j) => structuredClone(j)),
-      receipts: Array.from(this.receipts.values()).map((r) => structuredClone(r)),
+      definitions,
+      instances,
+      journal,
+      receipts,
+      definitionVersionSeq,
     };
   }
 
@@ -1430,50 +1572,75 @@ export class MemoryBpmsStore {
   }
 
   async importBackup(bundle, options = {}) {
-    const inspection = await this.inspectBackup(bundle, options);
-    if (!inspection.ok) {
-      throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
-    }
-    const { activeUpserts, archiveEntries } = inspection.plan;
-
-    for (const def of activeUpserts.definitions) {
-      this.definitions.set(def.definitionVersionId, structuredClone(def));
-      this._raiseDefinitionSeq(def.processId, def.version, def.deployedAtMs ?? Date.now());
-    }
-    for (const inst of activeUpserts.instances) {
-      this.instances.set(inst.instance_id, structuredClone(inst));
-      for (const [key, item] of this.workItems.entries()) {
-        if (item.instance_id === inst.instance_id) this.workItems.delete(key);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const currentSnapshot = await this._readActiveSnapshot();
+      const expectedFingerprint = computeSnapshotFingerprint(currentSnapshot);
+      const currentArchivedKeys = new Set(this.archivedLegacy.keys());
+      const inspection = await inspectBackupBundle(bundle, currentSnapshot, {
+        currentArchivedKeys,
+        conflictPolicy: options.conflictPolicy,
+        testLegacyDigests: options.testLegacyDigests,
+      });
+      if (!inspection.ok) {
+        throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
       }
-      for (const [key, tmr] of this.timers.entries()) {
-        if (tmr.instance_id === inst.instance_id) this.timers.delete(key);
+
+      // Re-verify live snapshot synchronously after async SHA-256 inspection to prevent TOCTOU races
+      const liveSnapshot = await this._readActiveSnapshot();
+      if (computeSnapshotFingerprint(liveSnapshot) !== expectedFingerprint) {
+        continue;
       }
-    }
-    for (const w of activeUpserts.workItems) {
-      this.workItems.set(w.key, structuredClone(w));
-    }
-    for (const t of activeUpserts.timers) {
-      this.timers.set(t.key, structuredClone(t));
-    }
-    for (const r of activeUpserts.receipts) {
-      this.receipts.set(r.key, structuredClone(r));
-    }
-    for (const j of activeUpserts.journal) {
-      this.journal.set(j.key, structuredClone(j));
-    }
-    for (const entry of archiveEntries) {
-      this.archivedLegacy.set(entry.key, structuredClone(entry));
+
+      const { activeUpserts, archiveEntries, definitionVersionSeq = [] } = inspection.plan;
+      const nowMs = Date.now();
+
+      for (const def of activeUpserts.definitions) {
+        this.definitions.set(def.definitionVersionId, structuredClone(def));
+        this._raiseDefinitionSeq(def.processId, def.version, def.deployedAtMs ?? nowMs);
+      }
+      for (const seqEntry of definitionVersionSeq) {
+        this._raiseDefinitionSeq(seqEntry.processId, seqEntry.lastVersion, nowMs);
+      }
+      for (const inst of activeUpserts.instances) {
+        this.instances.set(inst.instance_id, structuredClone(inst));
+        for (const [key, item] of this.workItems.entries()) {
+          if (item.instance_id === inst.instance_id) this.workItems.delete(key);
+        }
+        for (const [key, tmr] of this.timers.entries()) {
+          if (tmr.instance_id === inst.instance_id) this.timers.delete(key);
+        }
+      }
+      for (const w of activeUpserts.workItems) {
+        this.workItems.set(w.key, structuredClone(w));
+      }
+      for (const t of activeUpserts.timers) {
+        this.timers.set(t.key, structuredClone(t));
+      }
+      for (const r of activeUpserts.receipts) {
+        this.receipts.set(r.key, structuredClone(r));
+      }
+      for (const j of activeUpserts.journal) {
+        this.journal.set(j.key, structuredClone(j));
+      }
+      for (const entry of archiveEntries) {
+        this.archivedLegacy.set(entry.key, structuredClone(entry));
+      }
+
+      return {
+        definitions: inspection.counts.definitions,
+        instances: inspection.counts.instances,
+        journal: inspection.counts.journal,
+        archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+        archivedInstances: inspection.legacyArchiveCounts.instances,
+        unchangedCount: inspection.unchangedCount,
+        conflicts: inspection.conflicts.length,
+      };
     }
 
-    return {
-      definitions: inspection.counts.definitions,
-      instances: inspection.counts.instances,
-      journal: inspection.counts.journal,
-      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
-      archivedInstances: inspection.legacyArchiveCounts.instances,
-      unchangedCount: inspection.unchangedCount,
-      conflicts: inspection.conflicts.length,
-    };
+    throw createStructuredError(
+      "backup-conflict",
+      "Concurrent storage updates prevented backup restore from completing after retries",
+    );
   }
 
   async clearAll() {
