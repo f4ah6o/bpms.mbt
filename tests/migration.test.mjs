@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   BACKUP_FORMAT,
   BpmsRuntime,
+  DB_SCHEMA_VERSION,
   IndexedDbBpmsStore,
   LEGACY_ARCHIVE_FORMAT,
   LIBRARY_BATCH_RESERVATION_XML,
@@ -210,12 +211,12 @@ test("IndexedDB v1 -> v2 migration: quarantines exact digest matches, preserves 
   await deleteDb(dbName);
 });
 
-test("IndexedDB VersionError (future schema v3) stops safely without wiping data", async () => {
+test("IndexedDB VersionError (future schema > DB_SCHEMA_VERSION) stops safely without wiping data", async () => {
   const dbName = `test_future_${Date.now()}`;
   await deleteDb(dbName);
 
   await new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 3);
+    const req = indexedDB.open(dbName, DB_SCHEMA_VERSION + 1);
     req.onupgradeneeded = () => {
       req.result.createObjectStore("definitions", { keyPath: "definitionVersionId" });
     };

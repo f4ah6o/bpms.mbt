@@ -7,6 +7,7 @@ export {
   LEGACY_ARCHIVE_FORMAT,
   LEGACY_DEMO_XML_SHA256,
   MIGRATION_META_KEY,
+  MIGRATION_V3_META_KEY,
   MemoryBpmsStore,
   PRODUCTION_CHANNEL_NAME,
   PRODUCTION_DB_NAME,
@@ -17,7 +18,11 @@ export {
   hashPayload,
   inspectBackupBundle,
   isLegacyPayloadHash,
+  makeReceiptKey,
+  matchesReceiptIdentity,
   matchesReceiptPayloadHash,
+  parseReceiptKey,
+  planReceiptKeyMigration,
   sha256HexUtf8,
 } from "./store-contract.mjs";
 export { IndexedDbBpmsStore } from "./indexeddb-store.mjs";
