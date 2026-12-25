@@ -40,14 +40,26 @@ try {
 
   const smokeScript = `
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import path from "node:path";
 import { BpmsRuntime, LIBRARY_RETURN_XML } from "@f4ah6o/bpms";
 
+function findPackageJson(startFile) {
+  let dir = path.dirname(startFile);
+  while (true) {
+    const candidate = path.join(dir, "package.json");
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) throw new Error("package.json not found from " + startFile);
+    dir = parent;
+  }
+}
+
 const bpmsEntry = import.meta.resolve("@f4ah6o/bpms");
 const reqFromBpms = createRequire(bpmsEntry);
-const bpmnPkgPath = reqFromBpms.resolve("@f12o/bpmn/package.json");
-const bpmnPkg = reqFromBpms(bpmnPkgPath);
 const bpmnEntry = reqFromBpms.resolve("@f12o/bpmn");
+const bpmnPkgPath = findPackageJson(bpmnEntry);
+const bpmnPkg = JSON.parse(fs.readFileSync(bpmnPkgPath, "utf8"));
 const bpmnMod = await import(new URL("file://" + path.resolve(bpmnEntry)).href);
 const hasExportProcessIR = typeof bpmnMod.exportProcessIR === "function";
 console.log(JSON.stringify({
