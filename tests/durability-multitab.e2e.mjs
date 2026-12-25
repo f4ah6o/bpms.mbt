@@ -375,6 +375,103 @@ async function runMultiTabRaceTest(repoUrl) {
       `Expected timer to fire exactly once across 2 tabs, got A=${tickA.fired.length}, B=${tickB.fired.length}`,
     );
 
+    // Race 4 (Round 4): 2 tabs concurrently submit colliding receipt pairs ("a::b","c") vs ("a","b::c")
+    // and verify post-restore replay + definitionVersionSeq preservation in a fresh IndexedDB
+    const r4BrowserCheck = await (async () => {
+      const keepDefId =
+        depTabA.definition.version < depTabB.definition.version
+          ? depTabA.definition.definitionVersionId
+          : depTabB.definition.definitionVersionId;
+      const delDefId =
+        depTabA.definition.version > depTabB.definition.version
+          ? depTabA.definition.definitionVersionId
+          : depTabB.definition.definitionVersionId;
+      assert.notEqual(keepDefId, delDefId);
+
+      const [colA, colB] = await Promise.all([
+        tabA.evaluate(
+          ({ defId }) =>
+            window.__rt.startInstance({
+              definitionVersionId: defId,
+              instanceId: "a::b",
+              commandId: "c",
+              actor: "tab-a",
+              variables: { side: "A" },
+            }),
+          { defId: keepDefId },
+        ),
+        tabB.evaluate(
+          ({ defId }) =>
+            window.__rt.startInstance({
+              definitionVersionId: defId,
+              instanceId: "a",
+              commandId: "b::c",
+              actor: "tab-b",
+              variables: { side: "B" },
+            }),
+          { defId: keepDefId },
+        ),
+      ]);
+      assert.equal(colA.ok, true, "Tab A colliding pair ('a::b','c') should succeed");
+      assert.equal(colA.replayed, false);
+      assert.equal(colB.ok, true, "Tab B colliding pair ('a','b::c') should succeed");
+      assert.equal(colB.replayed, false);
+
+      // Delete latest LIBRARY_RETURN_XML (v2), export backup, restore into a brand-new IndexedDB
+      return tabA.evaluate(
+        async ({ delDefId, keepDefId, restoreDbName }) => {
+          await window.__store.deleteDefinition(delDefId);
+          const backup = await window.__store.exportBackup();
+          const freshStore = new window.__bpms.IndexedDbBpmsStore({
+            dbName: restoreDbName,
+            channelName: `ch_${restoreDbName}`,
+          });
+          await freshStore.importBackup(backup);
+          const freshRt = new window.__bpms.BpmsRuntime({
+            store: freshStore,
+            clock: () => 1_900_000_050_000,
+          });
+          const nextDep = await freshRt.deployDefinition({
+            xml: window.__bpms.LIBRARY_RETURN_XML,
+            label: "Post-Restore v3",
+          });
+          const replayA = await freshRt.startInstance({
+            definitionVersionId: keepDefId,
+            instanceId: "a::b",
+            commandId: "c",
+            actor: "tab-a",
+            variables: { side: "A" },
+          });
+          const replayB = await freshRt.startInstance({
+            definitionVersionId: keepDefId,
+            instanceId: "a",
+            commandId: "b::c",
+            actor: "tab-b",
+            variables: { side: "B" },
+          });
+          await freshStore.close();
+          return {
+            nextVersion: nextDep.definition?.version,
+            nextDefId: nextDep.definition?.definitionVersionId,
+            replayA: { ok: replayA.ok, replayed: replayA.replayed, id: replayA.instance?.instance_id },
+            replayB: { ok: replayB.ok, replayed: replayB.replayed, id: replayB.instance?.instance_id },
+          };
+        },
+        {
+          delDefId,
+          keepDefId,
+          restoreDbName: `${dbName}_restored`,
+        },
+      );
+    })();
+    assert.equal(r4BrowserCheck.nextVersion, 3, `Expected post-restore browser deploy to allocate v3, got ${r4BrowserCheck.nextVersion}`);
+    assert.equal(r4BrowserCheck.replayA.ok, true);
+    assert.equal(r4BrowserCheck.replayA.replayed, true);
+    assert.equal(r4BrowserCheck.replayA.id, "a::b");
+    assert.equal(r4BrowserCheck.replayB.ok, true);
+    assert.equal(r4BrowserCheck.replayB.replayed, true);
+    assert.equal(r4BrowserCheck.replayB.id, "a");
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 
