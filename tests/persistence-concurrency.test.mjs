@@ -274,4 +274,62 @@ for (const [label, makeStore] of [
     const revisions = journal.map((j) => j.revision);
     assert.equal(new Set(revisions).size, revisions.length);
   });
+
+  test(`${label}: P1-B BEFORE reproduction — mutating variables/input after invocation must not cause receipt vs persisted mismatch`, async (t) => {
+    const store = await makeStore(t);
+    const runtime = new BpmsRuntime({ store, clock: () => 1_700_000_000_000 });
+    const deployed = await runtime.deployDefinition({ xml: LIBRARY_RETURN_XML });
+    assert.equal(deployed.ok, true);
+
+    // 1. Synchronous mutation immediately after calling startInstance (before first await resolves)
+    const startVars = { amount: 1, nested: { tag: "initial" } };
+    const startPromise = runtime.startInstance({
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      commandId: "cmd-mut-sync",
+      actor: "patron-1",
+      variables: startVars,
+    });
+    startVars.amount = 999;
+    startVars.nested.tag = "mutated";
+    const startRes = await startPromise;
+    assert.equal(startRes.ok, true);
+    const persistedStart = await store.getInstance("case-mut-sync");
+    assert.equal(persistedStart.variables.amount, 1);
+    assert.equal(persistedStart.variables.nested.tag, "initial");
+    const expectedStartHash = await hashCommandPayload({
+      op: "start",
+      definitionVersionId: deployed.definition.definitionVersionId,
+      instanceId: "case-mut-sync",
+      actor: "patron-1",
+      variables: { amount: 1, nested: { tag: "initial" } },
+    });
+    const startReceipt = await store.getReceipt("case-mut-sync", "cmd-mut-sync");
+    assert.equal(startReceipt.payloadHash, expectedStartHash);
+
+    // 2. Deterministic barrier mutation between hashCommandPayload and persistence in completeWorkItem
+    const item = persistedStart.work_items.find((w) => w.status === "open");
+    assert.ok(item);
+    const completeInput = { amount: 1, bookTitle: "Original", conditionOk: true };
+    const origGetReceipt = store.getReceipt.bind(store);
+    store.getReceipt = async (...args) => {
+      completeInput.amount = 777;
+      completeInput.bookTitle = "MutatedBetweenHashAndPersist";
+      return origGetReceipt(...args);
+    };
+    const compRes = await runtime.completeWorkItem({
+      instanceId: "case-mut-sync",
+      activationId: item.activation_id,
+      actor: "counter-1",
+      actorRole: "library.counter",
+      input: completeInput,
+      commandId: "cmd-mut-comp",
+    });
+    store.getReceipt = origGetReceipt;
+    assert.equal(compRes.ok, true);
+    const persistedComp = await store.getInstance("case-mut-sync");
+    assert.equal(persistedComp.variables.amount, 1);
+    assert.equal(persistedComp.variables.bookTitle, "Original");
+    assert.equal(persistedComp.variables[`branch_${item.node_id}`].amount, 1);
+  });
 }
