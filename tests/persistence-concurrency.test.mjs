@@ -52,7 +52,7 @@ for (const [label, makeStore] of [
     const store = await makeStore(t);
     let now = 1_700_000_000_000;
     const runtime = new BpmsRuntime({ store, clock: () => now });
-    const deployed = await runtime.deployDefinition(LIBRARY_RETURN_XML);
+    const deployed = await runtime.deployDefinition({ xml: LIBRARY_RETURN_XML });
     assert.equal(deployed.ok, true);
 
     const start1 = await runtime.startInstance({
@@ -144,7 +144,7 @@ for (const [label, makeStore] of [
     const runtimeA = new BpmsRuntime({ store, clock: () => now });
     const runtimeB = new BpmsRuntime({ store, clock: () => now });
 
-    const deployed = await runtimeA.deployDefinition(LIBRARY_BATCH_RESERVATION_XML);
+    const deployed = await runtimeA.deployDefinition({ xml: LIBRARY_BATCH_RESERVATION_XML });
     assert.equal(deployed.ok, true);
 
     const started = await runtimeA.startInstance({
@@ -182,7 +182,7 @@ for (const [label, makeStore] of [
       activationId: firstItem.activation_id,
       actor: "tab-a",
       actorRole: firstItem.candidate_role,
-      input: { bookTitle: "Test", cardNumber: "L-1", pickupBranch: "本館" },
+      input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
       commandId: "cmd-stale",
       expectedRevision: 0,
     });
@@ -197,7 +197,7 @@ for (const [label, makeStore] of [
         activationId: firstItem.activation_id,
         actor: winner,
         actorRole: firstItem.candidate_role,
-        input: { bookTitle: "銀河鉄道の夜", cardNumber: "L-001", pickupBranch: "本館" },
+        input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
         commandId: "cmd-comp-a",
       }),
       runtimeB.completeWorkItem({
@@ -205,7 +205,7 @@ for (const [label, makeStore] of [
         activationId: firstItem.activation_id,
         actor: winner,
         actorRole: firstItem.candidate_role,
-        input: { bookTitle: "銀河鉄道の夜", cardNumber: "L-001", pickupBranch: "本館" },
+        input: { patronCardNo: "M-2026-0142", bookTitle: "銀河鉄道の夜", pickupBranch: "中央館" },
         commandId: "cmd-comp-b",
       }),
     ]);
@@ -219,7 +219,7 @@ for (const [label, makeStore] of [
       activationId: reviewItem.activation_id,
       actor: "staff-1",
       actorRole: reviewItem.candidate_role,
-      input: { decision: "approve", comment: "ok" },
+      input: { reviewDecision: "accept", revisionReason: "確認済み" },
       commandId: "cmd-approve",
     });
     assert.equal(approved.ok, true);
@@ -227,21 +227,24 @@ for (const [label, makeStore] of [
     // 4. Concurrent completion of parallel branches -> both succeed without lost update
     const openParallel = approved.instance.work_items.filter((w) => w.status === "open");
     assert.equal(openParallel.length, 2);
+    const upperItem = openParallel.find((w) => w.node_id === "reserveUpperVolume");
+    const lowerItem = openParallel.find((w) => w.node_id === "reserveLowerVolume");
+    assert.ok(upperItem && lowerItem);
     const [parA, parB] = await Promise.all([
       runtimeA.completeWorkItem({
         instanceId: "case-conc-1",
-        activationId: openParallel[0].activation_id,
+        activationId: upperItem.activation_id,
         actor: "staff-a",
-        actorRole: openParallel[0].candidate_role,
-        input: { shelfChecked: true },
+        actorRole: upperItem.candidate_role,
+        input: { upperVolumeReady: true, upperShelfCode: "010-M-1", upperNote: "確保" },
         commandId: "cmd-par-a",
       }),
       runtimeB.completeWorkItem({
         instanceId: "case-conc-1",
-        activationId: openParallel[1].activation_id,
+        activationId: lowerItem.activation_id,
         actor: "staff-b",
-        actorRole: openParallel[1].candidate_role,
-        input: { noticeSent: true },
+        actorRole: lowerItem.candidate_role,
+        input: { lowerVolumeReady: true, lowerShelfCode: "010-M-2", lowerNote: "確保" },
         commandId: "cmd-par-b",
       }),
     ]);
