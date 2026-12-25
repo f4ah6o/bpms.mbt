@@ -14,7 +14,59 @@ export const BACKUP_FORMAT = "bpms.mbt/backup@1";
 export const LEGACY_ARCHIVE_FORMAT = "bpms.mbt/legacy-archive@1";
 
 export const MIGRATION_META_KEY = "migration_v2";
+export const DEFINITION_VERSION_SEQ_PREFIX = "def_version_seq::";
 export const QUARANTINE_REASON = "previous-sample-fingerprint-match";
+
+export function makeDefinitionSeqKey(processId) {
+  return `${DEFINITION_VERSION_SEQ_PREFIX}${processId}`;
+}
+
+/**
+ * Computes the next strictly monotonic version number and unique definitionVersionId
+ * for a process using both existing stored definitions and the persisted per-process
+ * high-water mark so deletions, rollbacks, or restored gaps never reuse versions.
+ */
+export function allocateNextDefinitionRecord(existingDefinitions, seqRecord, payload) {
+  const { processId, xmlDigest, name, xml, ir, runtimeVersion, deployedAtMs } = payload;
+  let maxExisting = 0;
+  const takenIds = new Set();
+  for (const def of existingDefinitions ?? []) {
+    if (typeof def?.definitionVersionId === "string") {
+      takenIds.add(def.definitionVersionId);
+    }
+    if (def?.processId === processId && Number.isInteger(def.version) && def.version > maxExisting) {
+      maxExisting = def.version;
+    }
+  }
+  const seqLast =
+    Number.isInteger(seqRecord?.lastVersion) && seqRecord.lastVersion > 0 ? seqRecord.lastVersion : 0;
+  let versionNumber = Math.max(maxExisting, seqLast) + 1;
+  const digestPrefix = String(xmlDigest ?? "").slice(0, 8);
+  let definitionVersionId = `${processId}@v${versionNumber}-${digestPrefix}`;
+  while (takenIds.has(definitionVersionId)) {
+    versionNumber += 1;
+    definitionVersionId = `${processId}@v${versionNumber}-${digestPrefix}`;
+  }
+  const record = {
+    definitionVersionId,
+    processId,
+    name,
+    version: versionNumber,
+    digest: xmlDigest,
+    xmlDigest,
+    xml,
+    ir,
+    runtimeVersion,
+    deployedAtMs,
+  };
+  const nextSeqRecord = {
+    key: makeDefinitionSeqKey(processId),
+    processId,
+    lastVersion: versionNumber,
+    updatedAtMs: deployedAtMs,
+  };
+  return { record, nextSeqRecord };
+}
 
 /**
  * Neutral SHA-256 fingerprint (raw UTF-8 bytes) used to identify and safely
@@ -767,8 +819,44 @@ export class MemoryBpmsStore {
     return () => {};
   }
 
+  _raiseDefinitionSeq(processId, version, nowMs = Date.now()) {
+    if (typeof processId !== "string" || !processId || !Number.isInteger(version) || version <= 0) {
+      return;
+    }
+    const seqKey = makeDefinitionSeqKey(processId);
+    const existing = this.meta.get(seqKey);
+    const prev = Number.isInteger(existing?.lastVersion) ? existing.lastVersion : 0;
+    if (version > prev) {
+      this.meta.set(seqKey, {
+        key: seqKey,
+        processId,
+        lastVersion: version,
+        updatedAtMs: nowMs,
+      });
+    }
+  }
+
+  async allocateAndPutDefinition(payload) {
+    const seqKey = makeDefinitionSeqKey(payload.processId);
+    const { record, nextSeqRecord } = allocateNextDefinitionRecord(
+      Array.from(this.definitions.values()),
+      this.meta.get(seqKey) ?? null,
+      payload,
+    );
+    if (this.definitions.has(record.definitionVersionId)) {
+      throw createStructuredError(
+        "definition-id-conflict",
+        `Definition ID already exists: ${record.definitionVersionId}`,
+      );
+    }
+    this.definitions.set(record.definitionVersionId, structuredClone(record));
+    this.meta.set(nextSeqRecord.key, structuredClone(nextSeqRecord));
+    return structuredClone(record);
+  }
+
   async putDefinition(defRecord) {
     this.definitions.set(defRecord.definitionVersionId, structuredClone(defRecord));
+    this._raiseDefinitionSeq(defRecord.processId, defRecord.version, defRecord.deployedAtMs ?? Date.now());
     return defRecord;
   }
 
@@ -778,6 +866,10 @@ export class MemoryBpmsStore {
   }
 
   async deleteDefinition(definitionVersionId) {
+    const existing = this.definitions.get(definitionVersionId);
+    if (existing) {
+      this._raiseDefinitionSeq(existing.processId, existing.version);
+    }
     this.definitions.delete(definitionVersionId);
   }
 
@@ -905,6 +997,7 @@ export class MemoryBpmsStore {
 
     if (deployPlan.action === "deploy" || deployPlan.action === "deploy-renamed") {
       this.definitions.set(deployPlan.definition.definitionVersionId, structuredClone(deployPlan.definition));
+      this._raiseDefinitionSeq(deployPlan.definition.processId, deployPlan.definition.version, nowMs);
     }
 
     const metaRecord = {
@@ -1044,6 +1137,7 @@ export class MemoryBpmsStore {
 
     for (const def of activeUpserts.definitions) {
       this.definitions.set(def.definitionVersionId, structuredClone(def));
+      this._raiseDefinitionSeq(def.processId, def.version, def.deployedAtMs ?? Date.now());
     }
     for (const inst of activeUpserts.instances) {
       this.instances.set(inst.instance_id, structuredClone(inst));
