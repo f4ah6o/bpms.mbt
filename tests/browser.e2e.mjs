@@ -80,17 +80,19 @@ async function run() {
 
     // 1. patron completes submitReservation
     await page.click('.work-form button[type="submit"]');
-    await page.waitForSelector("#statusBanner");
+    await page.locator(".work-form").waitFor({ state: "detached" });
 
     // 2. library.counter accepts reviewRequest -> parallel split
     await page.selectOption("#roleSelect", "library.counter");
-    await page.waitForSelector(".work-form");
+    await page.waitForSelector('.work-form[data-form-ref="library.review@1"]');
     await page.click('.work-form button[type="submit"]');
+    await page.locator(".work-form").waitFor({ state: "detached" });
 
     // 3. library.upper completes reserveUpperVolume
     await page.selectOption("#roleSelect", "library.upper");
-    await page.waitForSelector(".work-form");
+    await page.waitForSelector('.work-form[data-form-ref="library.upper@1"]');
     await page.click('.work-form button[type="submit"]');
+    await page.locator(".work-form").waitFor({ state: "detached" });
 
     // 4. Close page and reopen a fresh page in the same context (verifies IndexedDB persistence)
     await page.close();
@@ -113,9 +115,10 @@ async function run() {
     await page2.goto(url, { waitUntil: "networkidle" });
     await page2.click('[data-tab="inbox"]');
     await page2.selectOption("#roleSelect", "library.lower");
-    await page2.waitForSelector(".work-form");
+    await page2.waitForSelector('.work-form[data-form-ref="library.lower@1"]');
     const joinStartMs = Date.now();
     await page2.click('.work-form button[type="submit"]');
+    await page2.locator(".work-form").waitFor({ state: "detached" });
 
     // 6. Real-time wall-clock PT10S timer check across reload:
     // At ~3s, timer must NOT have fired yet
@@ -132,13 +135,13 @@ async function run() {
     await page1.reload({ waitUntil: "networkidle" });
     await page1.click('[data-tab="inbox"]');
     await page1.selectOption("#roleSelect", "library.counter");
-    await page1.waitForSelector(".work-form");
+    await page1.waitForSelector('.work-form[data-form-ref="library.notify@1"]');
 
     // Complete notifyReady -> checkoutBooks -> completed
     await page1.click('.work-form button[type="submit"]');
-    await page1.waitForTimeout(300);
-    await page1.waitForSelector(".work-form");
+    await page1.waitForSelector('.work-form[data-form-ref="library.checkout@1"]');
     await page1.click('.work-form button[type="submit"]');
+    await page1.locator(".work-form").waitFor({ state: "detached" });
 
     await page1.click('[data-tab="instances"]');
     await page1.waitForFunction(() =>
