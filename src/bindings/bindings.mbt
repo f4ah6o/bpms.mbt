@@ -278,5 +278,9 @@ pub fn bpms_invoke(request_json : String) -> String {
     )
     return ToJson::to_json(plan).stringify()
   }
-  "{\"ok\":false,\"error_code\":\"unknown-op\",\"error_message\":\"Unknown operation: " + op + "\"}"
+  let err_out : Map[String, Json] = Map([])
+  err_out["ok"] = Json::boolean(false)
+  err_out["error_code"] = Json::string("unknown-op")
+  err_out["error_message"] = Json::string("Unknown operation: " + op)
+  Json::object(err_out).stringify()
 }

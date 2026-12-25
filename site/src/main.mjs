@@ -30,6 +30,7 @@ let store = null;
 let runtime = null;
 let tickTimerId = null;
 let unsubscribeSync = null;
+let detailRenderSeq = 0;
 
 const el = (id) => document.getElementById(id);
 
@@ -314,6 +315,7 @@ function highlightActiveNodes(svgEl, activeNodes) {
 }
 
 async function renderInstanceDetail() {
+  const renderSeq = ++detailRenderSeq;
   const container = el("instanceDetail");
   const inst = state.instances.find((i) => i.instance_id === state.selectedInstanceId);
   if (!inst) {
@@ -324,6 +326,7 @@ async function renderInstanceDetail() {
   const def = state.definitions.find((d) => d.definitionVersionId === inst.definition_version_id);
   const compat = runtime.inspectInstanceCompatibility(inst, def);
   const journal = await store.getJournal(inst.instance_id);
+  if (renderSeq !== detailRenderSeq) return;
   const nowMs = Date.now();
 
   let diagramHtml = `<p class="empty-state">固定された定義（<code>${escapeHtml(inst.definition_version_id)}</code>）が見つかりません。</p>`;
@@ -748,7 +751,7 @@ async function openRestorePreview(bundle) {
         : "";
     const conflictNote =
       inspection.conflicts.length > 0
-        ? `<li>既存レコードとのID重複（上書きマージ対象）: ${inspection.conflicts.length}件</li>`
+        ? `<li>既存レコードとのID重複（安全のため既存データを保持・スキップ）: ${inspection.conflicts.length}件</li>`
         : "";
     const warningNote =
       inspection.warnings.length > 0

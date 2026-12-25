@@ -106,7 +106,7 @@ test("IndexedDB v1 -> v2 migration: quarantines exact digest matches, preserves 
   await seedV1Database(dbName, {
     definitions: [
       {
-        definitionVersionId: "synthetic_sample@v1-old",
+        definitionVersionId: "synthetic_sample@v1-prev",
         processId: "synthetic_sample",
         name: "Previous Sample",
         version: 1,
@@ -135,7 +135,7 @@ test("IndexedDB v1 -> v2 migration: quarantines exact digest matches, preserves 
       },
     ],
     instances: [
-      { instance_id: "case-1", definition_version_id: "synthetic_sample@v1-old", status: "running", revision: 1, work_items: [], timers: [] },
+      { instance_id: "case-1", definition_version_id: "synthetic_sample@v1-prev", status: "running", revision: 1, work_items: [], timers: [] },
       // Prefix-sharing ID `case-10` belongs to user definition and MUST NOT be quarantined!
       { instance_id: "case-10", definition_version_id: "library_return@v1-user", status: "running", revision: 1, work_items: [], timers: [] },
     ],
@@ -181,7 +181,7 @@ test("IndexedDB v1 -> v2 migration: quarantines exact digest matches, preserves 
   assert.equal(res.archivedCounts.instances, 1);
 
   const activeDefs = await store.listDefinitions();
-  assert.equal(activeDefs.some((d) => d.definitionVersionId === "synthetic_sample@v1-old"), false);
+  assert.equal(activeDefs.some((d) => d.definitionVersionId === "synthetic_sample@v1-prev"), false);
   assert.equal(activeDefs.some((d) => d.definitionVersionId === "synthetic_sample@v2-edited"), true);
   assert.equal(activeDefs.some((d) => d.definitionVersionId === "library_return@v1-user"), true);
   assert.equal(activeDefs.some((d) => d.processId === "library_batch_reservation"), true);
@@ -192,7 +192,7 @@ test("IndexedDB v1 -> v2 migration: quarantines exact digest matches, preserves 
   // Normal backup excludes archivedLegacy
   const backup = await store.exportBackup();
   assert.equal(backup.format, BACKUP_FORMAT);
-  assert.equal(backup.definitions.some((d) => d.definitionVersionId === "synthetic_sample@v1-old"), false);
+  assert.equal(backup.definitions.some((d) => d.definitionVersionId === "synthetic_sample@v1-prev"), false);
   assert.equal(backup.instances.some((i) => i.instance_id === "case-1"), false);
 
   // Quarantine export & purge

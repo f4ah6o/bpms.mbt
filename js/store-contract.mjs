@@ -83,7 +83,7 @@ export function isPlainObject(value) {
 }
 
 export function hashPayload(value) {
-  const json = JSON.stringify(value ?? null);
+  const json = canonicalJson(value ?? null);
   let h = 2166136261;
   for (let i = 0; i < json.length; i++) {
     h ^= json.charCodeAt(i);
@@ -161,10 +161,16 @@ export function canonicalJson(value) {
 
 export function computeSnapshotFingerprint(snapshot) {
   const defIds = (snapshot.definitions ?? [])
-    .map((d) => `${d.definitionVersionId}:${typeof d.xml === "string" ? d.xml.length : -1}`)
+    .map((d) => `${d.definitionVersionId}:${typeof d.xml === "string" ? hashPayload(d.xml) : "non-string"}`)
     .sort();
   const insts = (snapshot.instances ?? [])
     .map((i) => `${i.instance_id}:${i.revision}:${i.definition_version_id}`)
+    .sort();
+  const workKeys = (snapshot.workItems ?? [])
+    .map((w) => `${w.key ?? `${w.instance_id}::${w.activation_id}`}:${w.status}:${w.assignee ?? ""}`)
+    .sort();
+  const timerKeys = (snapshot.timers ?? [])
+    .map((t) => `${t.key ?? `${t.instance_id}::${t.timer_id}`}:${t.status}:${t.due_at_ms}`)
     .sort();
   const receiptKeys = (snapshot.receipts ?? [])
     .map((r) => r.key ?? `${r.instanceId}::${r.commandId}`)
@@ -172,7 +178,7 @@ export function computeSnapshotFingerprint(snapshot) {
   const journalKeys = (snapshot.journal ?? [])
     .map((j) => j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`)
     .sort();
-  return hashPayload({ defIds, insts, receiptKeys, journalKeys });
+  return hashPayload({ defIds, insts, workKeys, timerKeys, receiptKeys, journalKeys });
 }
 
 /**
@@ -438,7 +444,7 @@ export function buildLegacyArchiveExport(entries, exportedAtMs = Date.now()) {
 export async function inspectBackupBundle(
   bundle,
   currentSnapshot,
-  { currentArchivedKeys = new Set(), testLegacyDigests = undefined } = {},
+  { currentArchivedKeys = new Set(), testLegacyDigests = undefined, conflictPolicy = "keep-existing" } = {},
 ) {
   const errors = [];
   const warnings = [];
@@ -640,8 +646,10 @@ export async function inspectBackupBundle(
           duplicates.push({ store: storeName, id, kind: "already-present" });
         } else {
           conflicts.push({ store: storeName, id });
-          activeUpserts[storeName].push(incoming);
-          activeCounts[storeName] += 1;
+          if (conflictPolicy === "overwrite") {
+            activeUpserts[storeName].push(incoming);
+            activeCounts[storeName] += 1;
+          }
         }
       } else {
         activeUpserts[storeName].push(incoming);
@@ -975,6 +983,12 @@ export class MemoryBpmsStore {
     }
     for (const inst of activeUpserts.instances) {
       this.instances.set(inst.instance_id, structuredClone(inst));
+      for (const [key, item] of this.workItems.entries()) {
+        if (item.instance_id === inst.instance_id) this.workItems.delete(key);
+      }
+      for (const [key, tmr] of this.timers.entries()) {
+        if (tmr.instance_id === inst.instance_id) this.timers.delete(key);
+      }
     }
     for (const w of activeUpserts.workItems) {
       this.workItems.set(w.key, structuredClone(w));

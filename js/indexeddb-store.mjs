@@ -309,15 +309,19 @@ export class IndexedDbBpmsStore {
       }
 
       // Re-verify live snapshot matches Phase 1 before mutating
-      const [liveDefs, liveInsts, liveReceipts, liveJournal] = await Promise.all([
+      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal] = await Promise.all([
         reqPromise(defStore.getAll()),
         reqPromise(instStore.getAll()),
+        reqPromise(workStore.getAll()),
+        reqPromise(timerStore.getAll()),
         reqPromise(receiptStore.getAll()),
         reqPromise(journalStore.getAll()),
       ]);
       const liveFingerprint = computeSnapshotFingerprint({
         definitions: liveDefs,
         instances: liveInsts,
+        workItems: liveWork,
+        timers: liveTimers,
         receipts: liveReceipts,
         journal: liveJournal,
       });
@@ -612,62 +616,121 @@ export class IndexedDbBpmsStore {
     return inspectBackupBundle(bundle, currentSnapshot, {
       currentArchivedKeys: new Set(archivedKeys),
       testLegacyDigests: options.testLegacyDigests,
+      conflictPolicy: options.conflictPolicy,
     });
   }
 
   /**
    * Non-destructive, atomic merge restore of `bpms.mbt/backup@1`.
-   * Classifies previous-sample records into `archivedLegacy` without clearing active stores.
+   * Classifies previous-sample records into `archivedLegacy` without clearing active stores,
+   * re-verifying the live snapshot fingerprint inside the write transaction to avoid TOCTOU races.
    */
   async importBackup(bundle, options = {}) {
-    const inspection = await this.inspectBackup(bundle, options);
-    if (!inspection.ok) {
-      throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
-    }
-
     const db = await this.open();
-    const { activeUpserts, archiveEntries } = inspection.plan;
-    const tx = db.transaction(ALL_STORES, "readwrite");
-    const done = txDone(tx);
 
-    for (const def of activeUpserts.definitions) {
-      tx.objectStore("definitions").put(def);
-    }
-    for (const inst of activeUpserts.instances) {
-      tx.objectStore("instances").put(inst);
-    }
-    for (const w of activeUpserts.workItems) {
-      tx.objectStore("workItems").put(w);
-    }
-    for (const t of activeUpserts.timers) {
-      tx.objectStore("timers").put(t);
-    }
-    for (const r of activeUpserts.receipts) {
-      tx.objectStore("receipts").put(r);
-    }
-    for (const j of activeUpserts.journal) {
-      tx.objectStore("journal").put(j);
-    }
-    for (const entry of archiveEntries) {
-      tx.objectStore("archivedLegacy").put(entry);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const currentSnapshot = await this._readActiveSnapshot(db);
+      const expectedFingerprint = computeSnapshotFingerprint(currentSnapshot);
+      const archTx = db.transaction(["archivedLegacy"], "readonly");
+      const archDone = txDone(archTx);
+      const archivedKeys = await reqPromise(archTx.objectStore("archivedLegacy").getAllKeys());
+      await archDone;
+
+      const inspection = await inspectBackupBundle(bundle, currentSnapshot, {
+        currentArchivedKeys: new Set(archivedKeys),
+        testLegacyDigests: options.testLegacyDigests,
+        conflictPolicy: options.conflictPolicy,
+      });
+      if (!inspection.ok) {
+        throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
+      }
+
+      const { activeUpserts, archiveEntries } = inspection.plan;
+      const tx = db.transaction(ALL_STORES, "readwrite");
+      const done = txDone(tx);
+      const defStore = tx.objectStore("definitions");
+      const instStore = tx.objectStore("instances");
+      const workStore = tx.objectStore("workItems");
+      const timerStore = tx.objectStore("timers");
+      const receiptStore = tx.objectStore("receipts");
+      const journalStore = tx.objectStore("journal");
+      const archiveStore = tx.objectStore("archivedLegacy");
+
+      const [liveDefs, liveInsts, liveWork, liveTimers, liveReceipts, liveJournal] = await Promise.all([
+        reqPromise(defStore.getAll()),
+        reqPromise(instStore.getAll()),
+        reqPromise(workStore.getAll()),
+        reqPromise(timerStore.getAll()),
+        reqPromise(receiptStore.getAll()),
+        reqPromise(journalStore.getAll()),
+      ]);
+      const liveFingerprint = computeSnapshotFingerprint({
+        definitions: liveDefs,
+        instances: liveInsts,
+        workItems: liveWork,
+        timers: liveTimers,
+        receipts: liveReceipts,
+        journal: liveJournal,
+      });
+
+      if (liveFingerprint !== expectedFingerprint) {
+        tx.abort();
+        try {
+          await done;
+        } catch {
+          // Expected abort on concurrent change; retry
+        }
+        continue;
+      }
+
+      for (const def of activeUpserts.definitions) {
+        defStore.put(def);
+      }
+      for (const inst of activeUpserts.instances) {
+        instStore.put(inst);
+        const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(inst.instance_id));
+        for (const k of oldWorkKeys) workStore.delete(k);
+        const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(inst.instance_id));
+        for (const k of oldTimerKeys) timerStore.delete(k);
+      }
+      for (const w of activeUpserts.workItems) {
+        workStore.put(w);
+      }
+      for (const t of activeUpserts.timers) {
+        timerStore.put(t);
+      }
+      for (const r of activeUpserts.receipts) {
+        receiptStore.put(r);
+      }
+      for (const j of activeUpserts.journal) {
+        journalStore.put(j);
+      }
+      for (const entry of archiveEntries) {
+        archiveStore.put(entry);
+      }
+
+      await done;
+      this.notify("backup-imported", {
+        definitions: inspection.counts.definitions,
+        instances: inspection.counts.instances,
+        archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+      });
+
+      return {
+        definitions: inspection.counts.definitions,
+        instances: inspection.counts.instances,
+        journal: inspection.counts.journal,
+        archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+        archivedInstances: inspection.legacyArchiveCounts.instances,
+        unchangedCount: inspection.unchangedCount,
+        conflicts: inspection.conflicts.length,
+      };
     }
 
-    await done;
-    this.notify("backup-imported", {
-      definitions: inspection.counts.definitions,
-      instances: inspection.counts.instances,
-      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
-    });
-
-    return {
-      definitions: inspection.counts.definitions,
-      instances: inspection.counts.instances,
-      journal: inspection.counts.journal,
-      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
-      archivedInstances: inspection.legacyArchiveCounts.instances,
-      unchangedCount: inspection.unchangedCount,
-      conflicts: inspection.conflicts.length,
-    };
+    throw createStructuredError(
+      "backup-conflict",
+      "Concurrent storage updates prevented backup restore from completing after retries",
+    );
   }
 
   /**

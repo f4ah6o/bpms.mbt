@@ -247,13 +247,58 @@ pub fn validate_process_ir(ir : ProcessIr) -> Array[Diagnostic] {
         parallel_joins += 1
       }
     }
-    if node.kind == "ExclusiveGateway" && out.length() == 0 {
-      diagnostics.push({
-        element_id: node.id,
-        code: "dead-end-gateway",
-        reason: "ExclusiveGateway has no outgoing sequence flows",
-        fix: "Connect at least one outgoing sequenceFlow from this gateway",
-      })
+    if node.kind == "ExclusiveGateway" {
+      if out.length() == 0 {
+        diagnostics.push({
+          element_id: node.id,
+          code: "dead-end-gateway",
+          reason: "ExclusiveGateway has no outgoing sequence flows",
+          fix: "Connect at least one outgoing sequenceFlow from this gateway",
+        })
+      }
+      let mut explicit_defaults : Int32 = 0
+      let mut found_default_flow = false
+      for flow in out {
+        if flow.is_default {
+          explicit_defaults += 1
+          if flow.condition_expr != "" {
+            diagnostics.push({
+              element_id: flow.id,
+              code: "default-flow-with-condition",
+              reason: "Default sequenceFlow must not have a conditionExpression",
+              fix: "Remove conditionExpression from the default sequenceFlow",
+            })
+          }
+        }
+        if node.default_flow != "" && flow.id == node.default_flow {
+          found_default_flow = true
+          if flow.condition_expr != "" {
+            diagnostics.push({
+              element_id: flow.id,
+              code: "default-flow-with-condition",
+              reason: "Default sequenceFlow must not have a conditionExpression",
+              fix: "Remove conditionExpression from the default sequenceFlow",
+            })
+          }
+        }
+      }
+      if node.default_flow != "" && !found_default_flow {
+        diagnostics.push({
+          element_id: node.id,
+          code: "invalid-default-flow",
+          reason: "ExclusiveGateway default flow is not one of its outgoing sequenceFlows: " +
+            node.default_flow,
+          fix: "Set default attribute to an outgoing sequenceFlow id of this gateway",
+        })
+      }
+      if explicit_defaults > 1 {
+        diagnostics.push({
+          element_id: node.id,
+          code: "multiple-default-flows",
+          reason: "ExclusiveGateway has multiple default outgoing sequenceFlows",
+          fix: "Mark at most one outgoing sequenceFlow as default",
+        })
+      }
     }
     if node.kind == "IntermediateCatchEvent" && out.length() != 1 {
       diagnostics.push({
@@ -533,20 +578,24 @@ pub fn advance_marking(
             }
             match find_condition(conditions, flow.id) {
               None =>
-                eval_error = Some({
-                  element_id: flow.id,
-                  code: "xor-missing-evaluation",
-                  reason: "Missing FEEL condition evaluation for flow " + flow.id,
-                  fix: "Provide FEEL evaluation results for all conditional outgoing flows",
-                })
-              Some(res) =>
-                if !res.ok {
+                if eval_error is None {
                   eval_error = Some({
                     element_id: flow.id,
-                    code: "xor-expression-error",
-                    reason: "FEEL condition error on " + flow.id + ": " + res.error,
-                    fix: "Fix the condition expression or supply the required input variable",
+                    code: "xor-missing-evaluation",
+                    reason: "Missing FEEL condition evaluation for flow " + flow.id,
+                    fix: "Provide FEEL evaluation results for all conditional outgoing flows",
                   })
+                }
+              Some(res) =>
+                if !res.ok {
+                  if eval_error is None {
+                    eval_error = Some({
+                      element_id: flow.id,
+                      code: "xor-expression-error",
+                      reason: "FEEL condition error on " + flow.id + ": " + res.error,
+                      fix: "Fix the condition expression or supply the required input variable",
+                    })
+                  }
                 } else if res.matched {
                   matched_flows.push(flow)
                 }

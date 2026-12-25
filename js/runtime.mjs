@@ -31,16 +31,92 @@ function makeId(prefix) {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const SAFE_SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "marker",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "title",
+  "desc",
+  "clipPath",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+]);
+
+function isUnsafeUriValue(value) {
+  const normalized = String(value ?? "")
+    .replace(/[\u0000-\u0020]+/g, "")
+    .toLowerCase();
+  return (
+    normalized.startsWith("javascript:") ||
+    normalized.startsWith("vbscript:") ||
+    normalized.startsWith("data:")
+  );
+}
+
 /**
- * Strips potentially active script/event-handler constructs from rendered SVG markup
+ * Strips active script, animation, foreignObject, and unsafe URI constructs from rendered SVG markup
  * so arbitrary user-provided BPMN XML can be previewed safely in the browser.
+ * Uses a strict DOM allowlist when DOMParser is available, with regex fallback in non-DOM runtimes.
  */
 export function sanitizeSvgMarkup(markup) {
-  return String(markup ?? "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject>/gi, "")
+  const raw = String(markup ?? "");
+  if (typeof DOMParser !== "undefined" && typeof XMLSerializer !== "undefined") {
+    try {
+      const doc = new DOMParser().parseFromString(raw, "image/svg+xml");
+      const root = doc.documentElement;
+      if (root && root.nodeName.toLowerCase() === "svg" && !doc.querySelector("parsererror")) {
+        const walk = (el) => {
+          for (const child of Array.from(el.children)) {
+            const tag = child.localName || child.nodeName;
+            if (!SAFE_SVG_TAGS.has(tag)) {
+              child.remove();
+              continue;
+            }
+            for (const attr of Array.from(child.attributes)) {
+              const name = attr.name.toLowerCase();
+              if (name.startsWith("on")) {
+                child.removeAttribute(attr.name);
+                continue;
+              }
+              if (name === "style" && /(?:url\s*\(|@import|expression\s*\()/i.test(attr.value)) {
+                child.removeAttribute(attr.name);
+                continue;
+              }
+              if ((name === "href" || name === "xlink:href" || name === "src") && isUnsafeUriValue(attr.value)) {
+                child.removeAttribute(attr.name);
+              }
+            }
+            walk(child);
+          }
+        };
+        for (const attr of Array.from(root.attributes)) {
+          if (attr.name.toLowerCase().startsWith("on")) {
+            root.removeAttribute(attr.name);
+          }
+        }
+        walk(root);
+        return new XMLSerializer().serializeToString(root);
+      }
+    } catch {
+      // Fall through to regex sanitization
+    }
+  }
+  return raw
+    .replace(/<(script|foreignObject|iframe|object|embed|style|animate|animateTransform|set|handler)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<(script|foreignObject|iframe|object|embed|style|animate|animateTransform|set|handler)\b[^>]*\/?>/gi, "")
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(href|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, "");
+    .replace(/(?:href|xlink:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*'|[^\s>]*(?:javascript|vbscript|data):[^\s>]*)/gi, "");
 }
 
 export class BpmsRuntime {
@@ -215,12 +291,30 @@ export class BpmsRuntime {
   }
 
   async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd") }) {
+    const payloadHash = hashPayload({ op: "claim", instanceId, activationId, actor, actorRole });
+    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    if (existingReceipt) {
+      const check = invokeKernel({
+        op: "check_receipt",
+        existing_state: existingReceipt.state,
+        existing_hash: existingReceipt.payloadHash,
+        incoming_hash: payloadHash,
+      });
+      if (check.status === "replay") {
+        return { ok: true, replayed: true, ...existingReceipt.response };
+      }
+      return {
+        ok: false,
+        error_code: "command-id-conflict",
+        error_message: `Command ${commandId} reused with different payload`,
+      };
+    }
+
     const inst = await this.store.getInstance(instanceId);
     if (!inst) {
       return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
     }
     const observedTimeMs = this.clock();
-    const payloadHash = hashPayload({ op: "claim", instanceId, activationId, actor, actorRole });
     const plan = invokeKernel({
       op: "claim_work_item",
       snapshot: inst,
