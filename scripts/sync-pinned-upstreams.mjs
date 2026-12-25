@@ -132,7 +132,11 @@ async function syncBpmn(pin, destDir) {
 async function syncWorkflows(pin, destDir) {
   const srcDir = await fetchPinnedRepo("workflows", pin.repo, pin.commit);
   if (path.resolve(destDir) === path.resolve(REPO_ROOT, ".mooncakes", "f4ah6o", "workflows")) {
-    execFileSync("moon", ["tree"], { cwd: REPO_ROOT, stdio: "inherit" });
+    try {
+      execFileSync("moon", ["check", "--target", "js"], { cwd: REPO_ROOT, stdio: "ignore" });
+    } catch {
+      // Expected on clean runners before overlaying pinned workflows.mbt symbols onto .mooncakes.
+    }
   }
   const targetCoreDir = path.join(destDir, "src", "core");
   if (!fs.existsSync(destDir)) {
