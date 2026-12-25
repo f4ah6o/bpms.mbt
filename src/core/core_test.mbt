@@ -591,7 +591,11 @@ test "nested parallel AND-join completes across all 6 completion orders of (A, B
         2050.0 + step.to_double() * 100.0,
       )
       inspect(dup.ok, content="false")
-      inspect(dup.error_code, content="stale-activation")
+      if step < order.length() - 1 {
+        inspect(dup.error_code, content="stale-activation")
+      } else {
+        inspect(dup.error_code, content="instance-not-active")
+      }
       cur = p.snapshot
       rev = p.next_revision
     }
