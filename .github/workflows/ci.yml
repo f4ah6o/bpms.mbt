@@ -40,12 +40,15 @@ jobs:
         run: |
           moon version
           moon update
+          node scripts/sync-pinned-upstreams.mjs --workflows-only
           npm run check:moon
           npm run test:moon
           npm run build:core
 
-      - name: Install npm dependencies
-        run: npm ci
+      - name: Install npm dependencies and sync pinned bpmn.mbt
+        run: |
+          npm ci
+          node scripts/sync-pinned-upstreams.mjs --bpmn-only
 
       - name: Run Node.js unit, integration, migration, and integrity tests
         run: npm run test:js
@@ -63,12 +66,14 @@ jobs:
 
       - name: Verify clean-environment npm pack consumer
         run: |
+          ORIG_DIR=$(pwd)
           TARBALL=$(npm pack --silent)
           WORKDIR=$(mktemp -d)
           cp "$TARBALL" "$WORKDIR/"
           cd "$WORKDIR"
           npm init -y >/dev/null 2>&1
           npm install "./$TARBALL" >/dev/null 2>&1
+          node "$ORIG_DIR/scripts/sync-pinned-upstreams.mjs" --bpmn-only --bpmn-dest "$WORKDIR/node_modules/@f12o/bpmn"
           node -e '
             import("@f4ah6o/bpms").then(async (m) => {
               const rt = new m.BpmsRuntime();

@@ -397,3 +397,62 @@ test "receipt idempotency check delegates replay semantics to workflows.mbt" {
   inspect(check_receipt_status("completed", "h1", "h1"), content="replay")
   inspect(check_receipt_status("completed", "h1", "h2"), content="conflict")
 }
+
+///|
+test "parallel gateway split isolates activation frames so concurrent tokens never cross-join" {
+  let ir : ProcessIr = {
+    process_id: "parallel_frame_isolation",
+    name: "Parallel Frame Isolation",
+    is_executable: true,
+    nodes: [
+      { id: "start", kind: "StartEvent", name: "Start", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "split", kind: "ParallelGateway", name: "Split", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "task_a", kind: "UserTask", name: "A", candidate_role: "staff", form_ref: "form_a", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "task_b", kind: "UserTask", name: "B", candidate_role: "staff", form_ref: "form_b", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "join", kind: "ParallelGateway", name: "Join", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "end", kind: "EndEvent", name: "End", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+    ],
+    flows: [
+      { id: "f0", source: "start", target: "split", condition_expr: "", is_default: false },
+      { id: "f_a", source: "split", target: "task_a", condition_expr: "", is_default: false },
+      { id: "f_b", source: "split", target: "task_b", condition_expr: "", is_default: false },
+      { id: "f_ja", source: "task_a", target: "join", condition_expr: "", is_default: false },
+      { id: "f_jb", source: "task_b", target: "join", condition_expr: "", is_default: false },
+      { id: "f_end", source: "join", target: "end", condition_expr: "", is_default: false },
+    ],
+  }
+  let s0 = plan_start_instance(ir, "case-frame", "def-v1", "c0", "staff", [], 1000.0)
+  inspect(s0.ok, content="true")
+  inspect(s0.snapshot.tokens.length(), content="2")
+  let frame1 = s0.snapshot.tokens[0].frame
+  let frame2 = s0.snapshot.tokens[1].frame
+  inspect(frame1 == frame2, content="true")
+  inspect(frame1 > 0, content="true")
+
+  let cross_snap : InstanceSnapshot = {
+    ..s0.snapshot,
+    work_items: [],
+    tokens: [
+      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101 },
+      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202 },
+    ],
+    next_serial: 12,
+  }
+  let (after_cross, cross_trs) = advance_marking(ir, cross_snap, [], 2000.0)
+  inspect(cross_trs.length(), content="0")
+  inspect(after_cross.tokens.length(), content="2")
+
+  let matched_snap : InstanceSnapshot = {
+    ..after_cross,
+    tokens: [
+      { serial: 10, node_id: "join", arrived_by: "f_ja", frame: 101 },
+      { serial: 11, node_id: "join", arrived_by: "f_jb", frame: 202 },
+      { serial: 12, node_id: "join", arrived_by: "f_jb", frame: 101 },
+    ],
+    next_serial: 13,
+  }
+  let (after_match, match_trs) = advance_marking(ir, matched_snap, [], 3000.0)
+  inspect(match_trs.length() > 0, content="true")
+  inspect(after_match.tokens.length(), content="1")
+  inspect(after_match.tokens[0].frame, content="202")
+}

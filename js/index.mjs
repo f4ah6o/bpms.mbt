@@ -21,7 +21,7 @@ export {
   sha256HexUtf8,
 } from "./store-contract.mjs";
 export { IndexedDbBpmsStore } from "./indexeddb-store.mjs";
-export { parseProcessIr, inspectBpmnXml, parseIsoDurationMs } from "./bpmn-parser.mjs";
+export { parseProcessIr, inspectBpmnXml, adaptCanonicalProcessIr, parseIsoDurationMs } from "./bpmn-parser.mjs";
 export { evaluateXorConditions } from "./feel-adapter.mjs";
 export {
   BUILTIN_DEFINITIONS,

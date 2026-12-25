@@ -1,0 +1,10 @@
+{
+  "bpmn": {
+    "repo": "f4ah6o/bpmn.mbt",
+    "commit": "2f9251b25de262e305a7861c8aa2522bdbb48793"
+  },
+  "workflows": {
+    "repo": "f4ah6o/workflows.mbt",
+    "commit": "fcb5a5accad634b07c92d7ca99b52ee3ed8ff607"
+  }
+}
