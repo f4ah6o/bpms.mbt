@@ -81,23 +81,38 @@
         </div>
       </div>
       <div id="librarySimBody" class="sim-body">
-        <div class="sim-stage-wrap">
-          <canvas
-            id="librarySimCanvas"
-            width="480"
-            height="268"
-            role="img"
-            aria-label="ワークフローと連動する 2.5D ピクセルアート図書館シミュレーション"
-          ></canvas>
+        <div class="sim-split-grid">
+          <div class="sim-stage-wrap">
+            <canvas
+              id="librarySimCanvas"
+              width="480"
+              height="300"
+              role="img"
+              aria-label="ワークフローと連動する 2.5D ピクセルアート図書館シミュレーション"
+            ></canvas>
+          </div>
+          <div class="sim-bpmn-card">
+            <div class="sim-bpmn-header">
+              <strong id="simBpmnTitle">BPMN ライブフロー</strong>
+              <div class="segmented" role="group" aria-label="ライブ図面表示形式">
+                <button id="btnSimDiagramBpmn" class="seg-btn active" type="button">BPMN</button>
+                <button id="btnSimDiagramFlow" class="seg-btn" type="button">業務フロー</button>
+              </div>
+            </div>
+            <div id="simBpmnViewport" class="svg-viewport sim-bpmn-viewport" aria-label="ライブ BPMN 図面"></div>
+          </div>
         </div>
-        <div class="sim-legend" aria-label="シミュレーション凡例">
-          <span class="sim-chip"><i class="sim-swatch" style="background:#3b82f6"></i>利用者 (patron)</span>
-          <span class="sim-chip"><i class="sim-swatch" style="background:#1f6f54"></i>窓口 (library.counter)</span>
-          <span class="sim-chip"><i class="sim-swatch" style="background:#0f766e"></i>上巻担当 (library.upper)</span>
-          <span class="sim-chip"><i class="sim-swatch" style="background:#c2410c"></i>下巻担当 (library.lower)</span>
-          <span class="sim-chip"><i class="sim-swatch" style="background:#d97706"></i>通知待機タイマー (PT10S)</span>
-          <span class="sim-hint">※ 館内のキャラクターをクリックすると対象案件と対応ロールへ移動します</span>
-        </div>
+        <details class="sim-legend-details">
+          <summary>凡例・操作ヒント</summary>
+          <div class="sim-legend" aria-label="シミュレーション凡例">
+            <span class="sim-chip"><i class="sim-swatch" style="background:#3b82f6"></i>利用者 (patron)</span>
+            <span class="sim-chip"><i class="sim-swatch" style="background:#1f6f54"></i>窓口 (library.counter)</span>
+            <span class="sim-chip"><i class="sim-swatch" style="background:#0f766e"></i>上巻担当 (library.upper)</span>
+            <span class="sim-chip"><i class="sim-swatch" style="background:#c2410c"></i>下巻担当 (library.lower)</span>
+            <span class="sim-chip"><i class="sim-swatch" style="background:#d97706"></i>通知待機タイマー (PT10S)</span>
+            <span class="sim-hint">※ 館内のキャラクターをクリックすると対象案件と対応ロールへ移動します</span>
+          </div>
+        </details>
       </div>
     </section>
 

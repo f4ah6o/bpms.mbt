@@ -18,6 +18,7 @@ const state = {
   currentRole: "patron",
   previewMode: "bpmn",
   instanceViewMode: "bpmn",
+  simDiagramMode: "bpmn",
   selectedInstanceId: null,
   definitions: [],
   instances: [],
@@ -484,6 +485,46 @@ function renderInstances() {
   renderInstanceDetail();
 }
 
+function renderSimBpmnDiagram() {
+  const viewport = el("simBpmnViewport");
+  const titleEl = el("simBpmnTitle");
+  if (!viewport || !runtime) return;
+
+  const targetInst =
+    state.instances.find((i) => i.instance_id === state.selectedInstanceId) ??
+    state.instances.find((i) => i.status !== "completed") ??
+    state.instances[0] ??
+    null;
+
+  const targetDef = targetInst
+    ? state.definitions.find((d) => d.definitionVersionId === targetInst.definition_version_id)
+    : state.definitions[0] ?? null;
+
+  const xml = targetDef?.xml || LIBRARY_BATCH_RESERVATION_XML;
+  const activeNodes = targetInst?.active_nodes ?? [];
+
+  if (titleEl) {
+    if (targetInst) {
+      const tokenLabel = activeNodes.length ? activeNodes.join(", ") : targetInst.status;
+      titleEl.textContent = `BPMN ライブフロー（${tokenLabel}）`;
+    } else {
+      titleEl.textContent = "BPMN ライブフロー（待機中）";
+    }
+  }
+
+  try {
+    const svg =
+      state.simDiagramMode === "flow"
+        ? runtime.renderBusinessFlowView(xml)
+        : runtime.renderDiagramSvg(xml);
+    viewport.innerHTML = svg;
+    const svgEl = viewport.querySelector("svg");
+    highlightActiveNodes(svgEl, activeNodes);
+  } catch (err) {
+    viewport.innerHTML = `<p class="empty-state">図面を表示できません: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
 function updateLibrarySim() {
   const scene = buildLibrarySimScene({
     instances: state.instances,
@@ -494,6 +535,7 @@ function updateLibrarySim() {
   if (librarySim) {
     librarySim.setScene(scene);
   }
+  renderSimBpmnDiagram();
   const summaryEl = el("simStatusSummary");
   if (!summaryEl) return;
   const s = scene.summary;
@@ -1206,6 +1248,20 @@ function bindEvents() {
     const btn = el("btnSimTogglePlay");
     btn.textContent = playing ? "一時停止" : "再生";
     btn.setAttribute("aria-pressed", playing ? "false" : "true");
+  });
+
+  el("btnSimDiagramBpmn")?.addEventListener("click", () => {
+    state.simDiagramMode = "bpmn";
+    el("btnSimDiagramBpmn").classList.add("active");
+    el("btnSimDiagramFlow")?.classList.remove("active");
+    renderSimBpmnDiagram();
+  });
+
+  el("btnSimDiagramFlow")?.addEventListener("click", () => {
+    state.simDiagramMode = "flow";
+    el("btnSimDiagramFlow").classList.add("active");
+    el("btnSimDiagramBpmn")?.classList.remove("active");
+    renderSimBpmnDiagram();
   });
 
   el("btnSimCollapse")?.addEventListener("click", () => {
