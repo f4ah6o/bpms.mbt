@@ -34,7 +34,7 @@
     "test": "npm run check:moon && npm run test:moon && npm run build:core && npm run test:js"
   },
   "dependencies": {
-    "@f12o/bpmn": "^0.1.0"
+    "@f12o/bpmn": "latest"
   },
   "devDependencies": {
     "fake-indexeddb": "6.2.9",
