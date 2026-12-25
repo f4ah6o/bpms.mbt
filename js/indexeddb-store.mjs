@@ -1,10 +1,11 @@
 /**
- * Browser IndexedDB durable adapter for bpms.mbt (schema v2).
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v3).
  *
- * Maintains `bpms_mbt_v1` at physical version 2 so v1-pinned clients cannot
- * overwrite migrated state, adds `meta` and `archivedLegacy` stores, and executes
- * all state commits, migrations, and safe backup restores inside single atomic
- * readwrite transactions with BroadcastChannel multi-tab sync.
+ * Maintains `bpms_mbt_v1` at physical version 3 so v1/v2-pinned clients cannot
+ * overwrite migrated state, uses unambiguous JSON composite keys for receipts,
+ * adds `meta` and `archivedLegacy` stores, and executes all state commits,
+ * migrations, and safe backup restores inside single atomic readwrite
+ * transactions with BroadcastChannel multi-tab sync.
  */
 
 import {
@@ -13,9 +14,13 @@ import {
   BACKUP_FORMAT,
   DB_SCHEMA_VERSION,
   MIGRATION_META_KEY,
+  MIGRATION_V3_META_KEY,
   PRODUCTION_CHANNEL_NAME,
   detectPayloadHashVersion,
+  makeReceiptKey,
+  matchesReceiptIdentity,
   matchesReceiptPayloadHash,
+  planReceiptKeyMigration,
   PRODUCTION_DB_NAME,
   QUARANTINE_REASON,
   allocateNextDefinitionRecord,
@@ -63,6 +68,7 @@ export class IndexedDbBpmsStore {
     this.dbPromise = null;
     this.onBeforeCommit = null;
     this.onAfterCommit = null;
+    this.onBeforeUpgradeCommit = null;
     this.channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null;
     this.channel?.unref?.();
   }
@@ -71,6 +77,7 @@ export class IndexedDbBpmsStore {
     if (this.dbPromise) return this.dbPromise;
     this.dbPromise = new Promise((resolve, reject) => {
       let settled = false;
+      let upgradeAbortError = null;
       const req = indexedDB.open(this.dbName, DB_SCHEMA_VERSION);
 
       req.onblocked = () => {
@@ -140,6 +147,68 @@ export class IndexedDbBpmsStore {
               });
             }
           };
+
+          // v1/v2 -> v3: atomically re-key legacy receipts from record's own (instanceId, commandId)
+          if ((ev.oldVersion ?? 0) > 0 && (ev.oldVersion ?? 0) < 3) {
+            const receiptStore = upgradeTx.objectStore("receipts");
+            const allReceiptsReq = receiptStore.getAll();
+            allReceiptsReq.onerror = () => {
+              upgradeAbortError = createStructuredError(
+                "receipt-migration-failed",
+                allReceiptsReq.error?.message || "Failed to read legacy receipts during v3 schema upgrade",
+              );
+              try {
+                upgradeTx.abort();
+              } catch {
+                // Transaction may already be aborting
+              }
+            };
+            allReceiptsReq.onsuccess = () => {
+              const plan = planReceiptKeyMigration(allReceiptsReq.result ?? []);
+              if (!plan.ok) {
+                upgradeAbortError = createStructuredError(
+                  "receipt-migration-failed",
+                  `Failed to migrate legacy receipt keys: ${plan.diagnostics.map((d) => d.reason).join("; ")}`,
+                  { diagnostics: plan.diagnostics },
+                );
+                upgradeTx.abort();
+                return;
+              }
+              for (const oldKey of plan.keysToDelete) {
+                receiptStore.delete(oldKey);
+              }
+              for (const rec of plan.records) {
+                receiptStore.put(rec);
+              }
+              metaStore.put({
+                key: MIGRATION_V3_META_KEY,
+                status: "completed",
+                schemaVersion: DB_SCHEMA_VERSION,
+                fromVersion: ev.oldVersion ?? 0,
+                migratedCount: plan.migratedCount,
+                unchangedCount: plan.unchangedCount,
+                updatedAtMs: Date.now(),
+              });
+              if (typeof this.onBeforeUpgradeCommit === "function") {
+                try {
+                  this.onBeforeUpgradeCommit(upgradeTx, plan);
+                } catch (hookErr) {
+                  upgradeAbortError = hookErr;
+                  upgradeTx.abort();
+                }
+              }
+            };
+          } else if ((ev.oldVersion ?? 0) === 0) {
+            metaStore.put({
+              key: MIGRATION_V3_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: 0,
+              migratedCount: 0,
+              unchangedCount: 0,
+              updatedAtMs: Date.now(),
+            });
+          }
         }
       };
 
@@ -164,8 +233,8 @@ export class IndexedDbBpmsStore {
 
       req.onerror = () => {
         const rawErr = req.error ?? new Error("Failed to open IndexedDB");
-        let wrapped = rawErr;
-        if (rawErr?.name === "VersionError") {
+        let wrapped = upgradeAbortError ?? rawErr;
+        if (!upgradeAbortError && rawErr?.name === "VersionError") {
           wrapped = createStructuredError(
             "db-version-too-new",
             "このブラウザにはより新しいスキーマ版のデータベースが存在するため、保護のため初期化せずに停止しました。",
@@ -361,7 +430,10 @@ export class IndexedDbBpmsStore {
         timerStore.delete(t.key);
       }
       for (const r of classification.archivedRecords.receipts) {
-        receiptStore.delete(r.key ?? `${r.instanceId}::${r.commandId}`);
+        if (typeof r.key === "string") receiptStore.delete(r.key);
+        if (typeof r.instanceId === "string" && r.instanceId.length > 0 && typeof r.commandId === "string" && r.commandId.length > 0) {
+          receiptStore.delete(makeReceiptKey(r.instanceId, r.commandId));
+        }
       }
       for (const j of classification.archivedRecords.journal) {
         journalStore.delete(j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`);
@@ -573,9 +645,18 @@ export class IndexedDbBpmsStore {
   }
 
   async getReceipt(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return null;
+    }
     const db = await this.open();
     const tx = db.transaction(["receipts"], "readonly");
-    return (await reqPromise(tx.objectStore("receipts").get(`${instanceId}::${commandId}`))) ?? null;
+    const rec = await reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId)));
+    return matchesReceiptIdentity(rec, instanceId, commandId) ? rec : null;
   }
 
   async getJournal(instanceId) {
@@ -596,8 +677,20 @@ export class IndexedDbBpmsStore {
     journalEntry,
     response,
   }) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return {
+        ok: false,
+        error_code: "invalid-input",
+        error_message: "instanceId and commandId must be non-empty strings",
+      };
+    }
     const db = await this.open();
-    const receiptKey = `${instanceId}::${commandId}`;
+    const receiptKey = makeReceiptKey(instanceId, commandId);
     const tx = db.transaction(["instances", "workItems", "timers", "receipts", "journal"], "readwrite");
     const done = txDone(tx);
     const instStore = tx.objectStore("instances");
@@ -606,7 +699,10 @@ export class IndexedDbBpmsStore {
     const receiptStore = tx.objectStore("receipts");
     const journalStore = tx.objectStore("journal");
 
-    const existingReceipt = await reqPromise(receiptStore.get(receiptKey));
+    const rawExistingReceipt = await reqPromise(receiptStore.get(receiptKey));
+    const existingReceipt = matchesReceiptIdentity(rawExistingReceipt, instanceId, commandId)
+      ? rawExistingReceipt
+      : null;
     if (existingReceipt) {
       await done;
       if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
