@@ -59,6 +59,7 @@ export class IndexedDbBpmsStore {
     this.onBlocked = onBlocked;
     this.onVersionChange = onVersionChange;
     this.dbPromise = null;
+    this.onBeforeCommit = null;
     this.channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null;
     this.channel?.unref?.();
   }
@@ -588,6 +589,10 @@ export class IndexedDbBpmsStore {
       state: "completed",
       response,
     });
+
+    if (typeof this.onBeforeCommit === "function") {
+      this.onBeforeCommit(tx, { instanceId, commandId, expectedRevision, nextInstance });
+    }
 
     await done;
     this.notify("instance-updated", { instanceId, revision: nextInstance.revision });

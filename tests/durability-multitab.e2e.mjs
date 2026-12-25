@@ -1,0 +1,404 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import { chromium } from "playwright";
+
+const REPO_ROOT = resolve(process.cwd());
+const DIST_DIR = resolve(REPO_ROOT, "site/dist");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".wasm": "application/wasm",
+};
+
+const RACE_HARNESS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BPMS P2-C Multi-Tab Race Harness</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "@f12o/bpmn": "/node_modules/@f12o/bpmn/dist/bindings/js.mjs"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>BPMS Multi-Tab Race Harness</h1>
+  <script type="module">
+    import * as bpms from "/js/index.mjs";
+    window.__bpms = bpms;
+    window.__bpmsReady = true;
+  </script>
+</body>
+</html>`;
+
+function startStaticServer(rootDir, { enableRaceHarness = false } = {}) {
+  return new Promise((resolveServer) => {
+    const server = createServer((req, res) => {
+      const reqPath = (req.url || "/").split("?")[0];
+      if (enableRaceHarness && reqPath === "/race-harness.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(RACE_HARNESS_HTML);
+        return;
+      }
+      const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
+      const filePath = resolve(rootDir, rel);
+      if (!filePath.startsWith(rootDir) || !existsSync(filePath)) {
+        res.writeHead(404);
+        res.end("Not Found");
+        return;
+      }
+      const ext = extname(filePath);
+      res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+      res.end(readFileSync(filePath));
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolveServer({ server, url: `http://127.0.0.1:${addr.port}/` });
+    });
+  });
+}
+
+async function runPersistentProfileRestartTest(siteUrl) {
+  const userDataDir = mkdtempSync(join(tmpdir(), "bpms-p2c-persistent-"));
+  const errors = [];
+
+  async function openFreshBrowserSession() {
+    const context = await chromium.launchPersistentContext(userDataDir, { headless: true });
+    const page = context.pages()[0] ?? (await context.newPage());
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    await page.goto(siteUrl, { waitUntil: "networkidle" });
+    await page.waitForSelector('#deployedList [data-action="start-instance"]');
+    return { context, page };
+  }
+
+  try {
+    // Session 1: Start library-batch-reservation -> submit -> accept -> complete upper branch only
+    const s1 = await openFreshBrowserSession();
+    await s1.page.click('#deployedList [data-action="start-instance"]');
+    await s1.page.waitForSelector(".work-form");
+    await s1.page.click('.work-form button[type="submit"]');
+    await s1.page.locator(".work-form").waitFor({ state: "detached" });
+
+    await s1.page.selectOption("#roleSelect", "library.counter");
+    await s1.page.waitForSelector('.work-form[data-form-ref="library.review@1"]');
+    await s1.page.click('.work-form button[type="submit"]');
+    await s1.page.locator(".work-form").waitFor({ state: "detached" });
+
+    await s1.page.selectOption("#roleSelect", "library.upper");
+    await s1.page.waitForSelector('.work-form[data-form-ref="library.upper@1"]');
+    await s1.page.click('.work-form button[type="submit"]');
+    await s1.page.locator(".work-form").waitFor({ state: "detached" });
+
+    // Full browser process close while waiting at parallel join
+    await s1.context.close();
+
+    // Session 2: Relaunch browser with same profile -> complete lower branch -> parallel join creates PT10S timer
+    const s2 = await openFreshBrowserSession();
+    await s2.page.click('[data-tab="inbox"]');
+    await s2.page.selectOption("#roleSelect", "library.lower");
+    await s2.page.waitForSelector('.work-form[data-form-ref="library.lower@1"]');
+    const joinTimeMs = Date.now();
+    await s2.page.click('.work-form button[type="submit"]');
+    await s2.page.locator(".work-form").waitFor({ state: "detached" });
+
+    // Full browser close immediately while PT10S timer is pending
+    await s2.context.close();
+
+    // Session 3: Relaunch after ~2s -> verify PT10S timer is still pending (not prematurely fired)
+    await new Promise((r) => setTimeout(r, 2_000));
+    const s3 = await openFreshBrowserSession();
+    await s3.page.click('[data-tab="instances"]');
+    await s3.page.waitForSelector("#instanceDetail table");
+    const detailWhileWaiting = await s3.page.locator("#instanceDetail").textContent();
+    assert.ok(detailWhileWaiting.includes("pending"), "Expected PT10S timer to remain pending across browser restart");
+
+    // Full browser close and wait until timer is overdue (> 11.5s from join)
+    await s3.context.close();
+    const waitMs = Math.max(1_000, 11_500 - (Date.now() - joinTimeMs));
+    await new Promise((r) => setTimeout(r, waitMs));
+
+    // Session 4: Relaunch browser after timer is overdue -> verify overdue timer fires on reopen
+    const s4 = await openFreshBrowserSession();
+    await s4.page.click('[data-tab="inbox"]');
+    await s4.page.selectOption("#roleSelect", "library.counter");
+    await s4.page.waitForSelector('.work-form[data-form-ref="library.notify@1"]', { timeout: 10_000 });
+
+    // Complete notifyReady -> checkoutBooks -> completed
+    await s4.page.click('.work-form button[type="submit"]');
+    await s4.page.waitForSelector('.work-form[data-form-ref="library.checkout@1"]');
+    await s4.page.click('.work-form button[type="submit"]');
+    await s4.page.locator(".work-form").waitFor({ state: "detached" });
+
+    await s4.page.click('[data-tab="instances"]');
+    await s4.page.waitForFunction(() =>
+      (document.querySelector("#instanceDetail")?.textContent || "").includes("completed"),
+    );
+
+    // Full browser close after completion
+    await s4.context.close();
+
+    // Session 5: Relaunch browser -> verify completed state preserved with zero pending timers/tasks
+    const s5 = await openFreshBrowserSession();
+    await s5.page.click('[data-tab="instances"]');
+    await s5.page.waitForFunction(() =>
+      (document.querySelector("#instanceDetail")?.textContent || "").includes("completed"),
+    );
+    const completedText = await s5.page.locator("#instanceDetail").textContent();
+    assert.ok(completedText.includes("completed"), "Expected completed instance state preserved after restart");
+    assert.ok(!completedText.includes("pending"), "Expected zero pending timers after completion and restart");
+    await s5.context.close();
+
+    assert.deepEqual(errors, [], `Expected zero browser errors in persistent restart E2E, got: ${errors.join("; ")}`);
+    console.log("P2-C Persistent Chromium Profile Restart E2E passed (parallel join -> timer wait -> overdue reopen -> completed).");
+  } finally {
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
+async function runMultiTabRaceTest(repoUrl) {
+  const userDataDir = mkdtempSync(join(tmpdir(), "bpms-p2c-multitab-"));
+  const harnessUrl = `${repoUrl}race-harness.html`;
+  const dbName = `bpms_p2c_race_${Date.now()}`;
+  const channelName = `ch_${dbName}`;
+  const errors = [];
+
+  try {
+    const context = await chromium.launchPersistentContext(userDataDir, { headless: true });
+    const tabA = context.pages()[0] ?? (await context.newPage());
+    const tabB = await context.newPage();
+
+    for (const [label, page] of [
+      ["tabA", tabA],
+      ["tabB", tabB],
+    ]) {
+      page.on("pageerror", (e) => errors.push(`${label} pageerror: ${e.message}`));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`${label} console.error: ${msg.text()}`);
+      });
+      await page.goto(harnessUrl, { waitUntil: "networkidle" });
+      await page.waitForFunction(() => window.__bpmsReady === true);
+    }
+
+    // Initialize separate IndexedDbBpmsStore + BpmsRuntime instances in both tabs pointing to the same IndexedDB
+    const initArgs = { dbName, channelName, initialNow: 1_900_000_000_000 };
+    await Promise.all([
+      tabA.evaluate(({ dbName, channelName, initialNow }) => {
+        window.__clockMs = initialNow;
+        window.__store = new window.__bpms.IndexedDbBpmsStore({ dbName, channelName });
+        window.__rt = new window.__bpms.BpmsRuntime({ store: window.__store, clock: () => window.__clockMs });
+      }, initArgs),
+      tabB.evaluate(({ dbName, channelName, initialNow }) => {
+        window.__clockMs = initialNow;
+        window.__store = new window.__bpms.IndexedDbBpmsStore({ dbName, channelName });
+        window.__rt = new window.__bpms.BpmsRuntime({ store: window.__store, clock: () => window.__clockMs });
+      }, initArgs),
+    ]);
+
+    // Deploy & start instance in Tab A
+    const started = await tabA.evaluate(async () => {
+      const dep = await window.__rt.deployDefinition({ xml: window.__bpms.LIBRARY_BATCH_RESERVATION_XML });
+      if (!dep.ok) throw new Error("Deploy failed");
+      const st = await window.__rt.startInstance({
+        definitionVersionId: dep.definition.definitionVersionId,
+        instanceId: "case-multitab-1",
+        commandId: "cmd-mt-start",
+        actor: "patron-1",
+      });
+      if (!st.ok) throw new Error("Start failed");
+      return {
+        revision: st.instance.revision,
+        submitActId: st.instance.work_items.find((w) => w.status === "open").activation_id,
+      };
+    });
+
+    // Race 1: Two tabs concurrently claim the exact same work item at the same revision -> exactly 1 winner
+    const [claimA, claimB] = await Promise.all([
+      tabA.evaluate(
+        ({ actId, rev }) =>
+          window.__rt.claimWorkItem({
+            instanceId: "case-multitab-1",
+            activationId: actId,
+            actor: "patron-tab-a",
+            actorRole: "patron",
+            commandId: "cmd-mt-claim-a",
+            expectedRevision: rev,
+          }),
+        { actId: started.submitActId, rev: started.revision },
+      ),
+      tabB.evaluate(
+        ({ actId, rev }) =>
+          window.__rt.claimWorkItem({
+            instanceId: "case-multitab-1",
+            activationId: actId,
+            actor: "patron-tab-b",
+            actorRole: "patron",
+            commandId: "cmd-mt-claim-b",
+            expectedRevision: rev,
+          }),
+        { actId: started.submitActId, rev: started.revision },
+      ),
+    ]);
+    assert.equal(
+      [claimA.ok, claimB.ok].filter(Boolean).length,
+      1,
+      `Expected exactly 1 claim winner across 2 tabs, got A=${claimA.ok} (${claimA.error_code}), B=${claimB.ok} (${claimB.error_code})`,
+    );
+    const claimWinner = claimA.ok ? "patron-tab-a" : "patron-tab-b";
+
+    // Advance to parallel fork (upper + lower)
+    const parallelItems = await tabA.evaluate(
+      async ({ actId, actor }) => {
+        const s1 = await window.__rt.completeWorkItem({
+          instanceId: "case-multitab-1",
+          activationId: actId,
+          actor,
+          actorRole: "patron",
+          input: { patronCardNo: "M-99", bookTitle: "2-Tab Race", pickupBranch: "中央館" },
+          commandId: "cmd-mt-submit",
+        });
+        if (!s1.ok) throw new Error(`submit failed: ${s1.error_code}`);
+        const revItem = s1.instance.work_items.find((w) => w.status === "open");
+        const s2 = await window.__rt.completeWorkItem({
+          instanceId: "case-multitab-1",
+          activationId: revItem.activation_id,
+          actor: "counter-1",
+          actorRole: "library.counter",
+          input: { reviewDecision: "accept", revisionReason: "" },
+          commandId: "cmd-mt-review",
+        });
+        if (!s2.ok) throw new Error(`review failed: ${s2.error_code}`);
+        return {
+          upperActId: s2.instance.work_items.find((w) => w.status === "open" && w.node_id === "reserveUpperVolume").activation_id,
+          lowerActId: s2.instance.work_items.find((w) => w.status === "open" && w.node_id === "reserveLowerVolume").activation_id,
+        };
+      },
+      { actId: started.submitActId, actor: claimWinner },
+    );
+
+    // Race 2: Two tabs simultaneously complete parallel sibling branches (upper in Tab A, lower in Tab B)
+    const [parA, parB] = await Promise.all([
+      tabA.evaluate(
+        (actId) =>
+          window.__rt.completeWorkItem({
+            instanceId: "case-multitab-1",
+            activationId: actId,
+            actor: "upper-tab-a",
+            actorRole: "library.upper",
+            input: { upperVolumeReady: true, upperShelfCode: "U-A", upperNote: "" },
+            commandId: "cmd-mt-upper",
+          }),
+        parallelItems.upperActId,
+      ),
+      tabB.evaluate(
+        (actId) =>
+          window.__rt.completeWorkItem({
+            instanceId: "case-multitab-1",
+            activationId: actId,
+            actor: "lower-tab-b",
+            actorRole: "library.lower",
+            input: { lowerVolumeReady: true, lowerShelfCode: "L-B", lowerNote: "" },
+            commandId: "cmd-mt-lower",
+          }),
+        parallelItems.lowerActId,
+      ),
+    ]);
+    assert.equal(parA.ok, true, `Expected upper parallel branch completion to succeed, got ${parA.error_code}`);
+    assert.equal(parB.ok, true, `Expected lower parallel branch completion to succeed, got ${parB.error_code}`);
+
+    const afterJoin = await tabA.evaluate(async () => {
+      const timers = await window.__store.listPendingTimers();
+      const inst = await window.__store.getInstance("case-multitab-1");
+      return { timers, revision: inst.revision };
+    });
+    assert.equal(afterJoin.timers.length, 1, "Expected exactly 1 pending timer after concurrent parallel join");
+
+    // Race 3: Two tabs simultaneously fire the same overdue timer -> fires exactly once
+    const fireTimeMs = afterJoin.timers[0].due_at_ms + 500;
+    const [tickA, tickB] = await Promise.all([
+      tabA.evaluate((t) => {
+        window.__clockMs = t;
+        return window.__rt.tickDueTimers();
+      }, fireTimeMs),
+      tabB.evaluate((t) => {
+        window.__clockMs = t;
+        return window.__rt.tickDueTimers();
+      }, fireTimeMs),
+    ]);
+    assert.equal(
+      tickA.fired.length + tickB.fired.length,
+      1,
+      `Expected timer to fire exactly once across 2 tabs, got A=${tickA.fired.length}, B=${tickB.fired.length}`,
+    );
+
+    // Close entire browser and reopen to verify durable state + contiguous journal revisions
+    await context.close();
+
+    const context2 = await chromium.launchPersistentContext(userDataDir, { headless: true });
+    const verifyTab = context2.pages()[0] ?? (await context2.newPage());
+    await verifyTab.goto(harnessUrl, { waitUntil: "networkidle" });
+    await verifyTab.waitForFunction(() => window.__bpmsReady === true);
+    const verified = await verifyTab.evaluate(
+      async ({ dbName, channelName }) => {
+        const store = new window.__bpms.IndexedDbBpmsStore({ dbName, channelName });
+        const inst = await store.getInstance("case-multitab-1");
+        const journal = await store.getJournal("case-multitab-1");
+        const timers = await store.listPendingTimers();
+        await store.close();
+        return {
+          status: inst.status,
+          revision: inst.revision,
+          openNodes: inst.work_items.filter((w) => w.status === "open").map((w) => w.node_id),
+          journalRevisions: journal.map((j) => j.revision),
+          pendingTimers: timers.length,
+        };
+      },
+      { dbName, channelName },
+    );
+    await context2.close();
+
+    assert.equal(verified.status, "waiting");
+    assert.deepEqual(verified.openNodes, ["notifyReady"]);
+    assert.equal(verified.pendingTimers, 0);
+    assert.deepEqual(
+      verified.journalRevisions,
+      Array.from({ length: verified.journalRevisions.length }, (_, i) => i + 1),
+      `Expected strictly contiguous journal revisions, got ${JSON.stringify(verified.journalRevisions)}`,
+    );
+    assert.deepEqual(errors, [], `Expected zero browser errors in 2-tab race E2E, got: ${errors.join("; ")}`);
+    console.log("P2-C 2-Tab Same-Origin Real IndexedDB Race E2E passed (claim race, parallel sibling race, timer fire race, restart verification).");
+  } finally {
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  assert.ok(existsSync(join(DIST_DIR, "index.html")), "site/dist/index.html must exist before running E2E");
+  const siteSrv = await startStaticServer(DIST_DIR);
+  const repoSrv = await startStaticServer(REPO_ROOT, { enableRaceHarness: true });
+  try {
+    await runPersistentProfileRestartTest(siteSrv.url);
+    await runMultiTabRaceTest(repoSrv.url);
+  } finally {
+    siteSrv.server.close();
+    repoSrv.server.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
