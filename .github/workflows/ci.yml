@@ -36,19 +36,17 @@ jobs:
           node scripts/install-toolchain.mjs
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
-      - name: Install MoonBit dependencies and verify core
+      - name: Bootstrap dependencies and pinned upstreams (empty cache)
         run: |
           moon version
-          moon update
-          node scripts/sync-pinned-upstreams.mjs --workflows-only
+          npm run bootstrap -- --clean-cache
           npm run check:moon
           npm run test:moon
-          npm run build:core
 
-      - name: Install npm dependencies and sync pinned bpmn.mbt
+      - name: Verify bootstrap re-run determinism
         run: |
-          npm ci
-          node scripts/sync-pinned-upstreams.mjs --bpmn-only
+          npm run bootstrap
+          npm run verify:pins
 
       - name: Run Node.js unit, integration, migration, and integrity tests
         run: npm run test:js
@@ -65,32 +63,7 @@ jobs:
         run: npm run test:e2e
 
       - name: Verify clean-environment npm pack consumer
-        run: |
-          ORIG_DIR=$(pwd)
-          TARBALL=$(npm pack --silent)
-          WORKDIR=$(mktemp -d)
-          cp "$TARBALL" "$WORKDIR/"
-          cd "$WORKDIR"
-          npm init -y >/dev/null 2>&1
-          npm install "./$TARBALL" >/dev/null 2>&1
-          node "$ORIG_DIR/scripts/sync-pinned-upstreams.mjs" --bpmn-only --bpmn-dest "$WORKDIR/node_modules/@f12o/bpmn"
-          node -e '
-            import("@f4ah6o/bpms").then(async (m) => {
-              const rt = new m.BpmsRuntime();
-              const dep = await rt.deployDefinition({ xml: m.LIBRARY_RETURN_XML });
-              if (!dep.ok) throw new Error("deploy failed");
-              const s = await rt.startInstance({ definitionVersionId: dep.definition.definitionVersionId });
-              const c = await rt.completeWorkItem({
-                instanceId: s.instance.instance_id,
-                activationId: s.instance.work_items[0].activation_id,
-                actor: "consumer-test",
-                actorRole: "library.counter",
-                input: { bookTitle: "Test Book", conditionOk: true },
-              });
-              if (!c.ok || c.instance.status !== "completed") throw new Error("workflow failed");
-              console.log("npm pack consumer verified OK");
-            });
-          '
+        run: npm run verify:consumer
 
       - name: Upload built site artifact
         uses: actions/upload-artifact@v7

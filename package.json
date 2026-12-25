@@ -24,6 +24,9 @@
     "README.md"
   ],
   "scripts": {
+    "bootstrap": "node scripts/bootstrap.mjs",
+    "verify:pins": "node scripts/sync-pinned-upstreams.mjs --verify",
+    "verify:consumer": "node scripts/verify-consumer-pack.mjs",
     "check:moon": "moon check --target js",
     "test:moon": "moon test --target js",
     "build:core": "node scripts/build-core.mjs",
@@ -34,7 +37,7 @@
     "test": "npm run check:moon && npm run test:moon && npm run build:core && npm run test:js"
   },
   "dependencies": {
-    "@f12o/bpmn": "latest"
+    "@f12o/bpmn": "2026.12.22"
   },
   "devDependencies": {
     "fake-indexeddb": "6.2.9",

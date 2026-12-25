@@ -62,17 +62,18 @@ Node.js 22 以上および `.moonbit-toolchain.json` に固定された MoonBit 
 # MoonBit ツールチェイン導入（Linux x86_64）
 node scripts/install-toolchain.mjs
 
-# 依存パッケージ取得
-moon update
-npm ci
+# 統一ブートストラップ（npm ci → moon update → pinned upstreams 同期・SHA-256 検証 → build:core）
+npm run bootstrap
 
-# MoonBit チェック・テスト・コア JS ビルド
+# MoonBit チェック・テスト
 npm run check:moon
 npm run test:moon
-npm run build:core
 
 # Node.js 統合・移行・整合性テスト
 npm run test:js
+
+# 外部 tarball コンシューマ検証（未公開 upstream commit 含む再現手順）
+npm run verify:consumer
 
 # 静的サイトビルド・開発サーバ
 npm run build:site
