@@ -290,6 +290,12 @@ export async function syncBpmn(pin, destDir) {
   const srcDir = await ensureBuiltBpmnCache(pin);
   fs.mkdirSync(destDir, { recursive: true });
   fs.copyFileSync(path.join(srcDir, "package.json"), path.join(destDir, "package.json"));
+  for (const noticeFile of ["LICENSE", "LICENSE.md", "NOTICE", "README.md"]) {
+    const srcNotice = path.join(srcDir, noticeFile);
+    if (fs.existsSync(srcNotice)) {
+      fs.copyFileSync(srcNotice, path.join(destDir, noticeFile));
+    }
+  }
   copyDir(path.join(srcDir, "bindings"), path.join(destDir, "bindings"));
   copyDir(path.join(srcDir, "dist", "bindings"), path.join(destDir, "dist", "bindings"));
   const manifest = buildBpmnManifest(pin, destDir);

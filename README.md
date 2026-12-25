@@ -72,8 +72,11 @@ npm run test:moon
 # Node.js 統合・移行・整合性テスト
 npm run test:js
 
-# 外部 tarball コンシューマ検証（未公開 upstream commit 含む再現手順）
+# 外部 tarball コンシューマ検証（2パッケージ overrides 統合検証）
 npm run verify:consumer
+
+# 単体 tarball 配布検証（overrides なし・空キャッシュ・単体 npm install）
+npm run verify:consumer:standalone
 
 # 静的サイトビルド・開発サーバ
 npm run build:site

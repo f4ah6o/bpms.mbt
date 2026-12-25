@@ -41,6 +41,9 @@
   "dependencies": {
     "@f12o/bpmn": "2026.12.22"
   },
+  "bundleDependencies": [
+    "@f12o/bpmn"
+  ],
   "devDependencies": {
     "fake-indexeddb": "6.2.9",
     "playwright": "^1.52.0",
