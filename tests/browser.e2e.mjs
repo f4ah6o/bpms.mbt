@@ -58,6 +58,10 @@ async function run() {
     await page.goto(url, { waitUntil: "networkidle" });
     await page.waitForSelector('#deployedList [data-action="start-instance"]');
 
+    // Hidden alert banners must stay visually hidden when DB opens cleanly without legacy archive
+    assert.equal(await page.locator("#dbErrorBanner").isVisible(), false, "#dbErrorBanner must be hidden on normal startup");
+    assert.equal(await page.locator("#archiveBanner").isVisible(), false, "#archiveBanner must be hidden when no legacy records exist");
+
     // Verify 2.5D pixel-art library simulation canvas renders non-blank pixels and toggles play/pause
     const simMetrics = await page.evaluate(() => {
       const canvas = document.getElementById("librarySimCanvas");
