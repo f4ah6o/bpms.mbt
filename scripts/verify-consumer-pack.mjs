@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Verifies external package consumer installation from packed tarballs in a
- * clean temporary directory without overwriting node_modules manually.
+ * clean temporary directory using standard npm `overrides` (no manual
+ * node_modules overwrite hacks).
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -19,8 +20,8 @@ try {
     encoding: "utf8",
   }).trim();
 
-  // Pack the pinned @f12o/bpmn commit into the same temp dir so npm installs both
-  // packages via standard tarball resolution (no manual node_modules overwrite).
+  // Pack the pinned @f12o/bpmn commit into the same temp dir so npm resolves it
+  // via standard package.json `overrides` (no manual node_modules overwrite).
   execFileSync("node", ["scripts/sync-pinned-upstreams.mjs", "--pack-bpmn", workDir], {
     cwd: REPO_ROOT,
     stdio: "inherit",
@@ -30,8 +31,21 @@ try {
     throw new Error("Failed to locate packed @f12o/bpmn tarball");
   }
 
-  execFileSync("npm", ["init", "-y"], { cwd: workDir, stdio: "ignore" });
-  execFileSync("npm", ["install", `./${bpmnTgz}`, `./${bpmsTgz}`], {
+  const consumerPkg = {
+    name: "bpms-external-consumer-test",
+    version: "1.0.0",
+    private: true,
+    type: "module",
+    dependencies: {
+      "@f12o/bpmn": `file:./${bpmnTgz}`,
+      "@f4ah6o/bpms": `file:./${bpmsTgz}`,
+    },
+    overrides: {
+      "@f12o/bpmn": "$@f12o/bpmn",
+    },
+  };
+  fs.writeFileSync(path.join(workDir, "package.json"), `${JSON.stringify(consumerPkg, null, 2)}\n`, "utf8");
+  execFileSync("npm", ["install"], {
     cwd: workDir,
     stdio: "inherit",
   });
