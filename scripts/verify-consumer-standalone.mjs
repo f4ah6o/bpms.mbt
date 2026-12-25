@@ -32,7 +32,7 @@ try {
   const cleanEnv = { ...process.env };
   delete cleanEnv.NODE_PATH;
 
-  execFileSync("npm", ["install", "--cache", cacheDir, `./${bpmsTgz}`], {
+  execFileSync("npm", ["install", "--offline", "--no-audit", "--no-fund", "--cache", cacheDir, `./${bpmsTgz}`], {
     cwd: workDir,
     env: cleanEnv,
     stdio: "inherit",
@@ -72,12 +72,16 @@ const relEntry = typeof mainExport === "string"
   : (mainExport?.import ?? mainExport?.default ?? bpmnPkg.main ?? "./index.js");
 const bpmnMod = await import(pathToFileURL(path.resolve(bpmnRoot, relEntry)).href);
 const hasExportProcessIR = typeof bpmnMod.exportProcessIR === "function";
+const bundledInsideBpms = bpmnRoot.startsWith(bpmsRoot);
 console.log(JSON.stringify({
   resolvedBpmnVersion: bpmnPkg.version,
   resolvedBpmnPkgPath: bpmnPkgPath,
-  bundledInsideBpms: bpmnRoot.startsWith(bpmsRoot),
+  bundledInsideBpms,
   hasExportProcessIR,
 }, null, 2));
+if (!bundledInsideBpms) {
+  throw new Error(\`Expected @f12o/bpmn to be bundled inside @f4ah6o/bpms, but resolved \${bpmnPkgPath}\`);
+}
 if (!hasExportProcessIR) {
   throw new Error(\`Resolved @f12o/bpmn@\${bpmnPkg.version} (\${bpmnPkgPath}) does not expose exportProcessIR()\`);
 }
