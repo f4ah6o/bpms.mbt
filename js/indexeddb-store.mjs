@@ -1,10 +1,11 @@
 /**
- * Browser IndexedDB durable adapter for bpms.mbt (schema v2).
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v3).
  *
- * Maintains `bpms_mbt_v1` at physical version 2 so v1-pinned clients cannot
- * overwrite migrated state, adds `meta` and `archivedLegacy` stores, and executes
- * all state commits, migrations, and safe backup restores inside single atomic
- * readwrite transactions with BroadcastChannel multi-tab sync.
+ * Maintains `bpms_mbt_v1` at physical version 3 so v1/v2-pinned clients cannot
+ * overwrite migrated state, uses unambiguous JSON composite keys for receipts,
+ * adds `meta` and `archivedLegacy` stores, and executes all state commits,
+ * migrations, and safe backup restores inside single atomic readwrite
+ * transactions with BroadcastChannel multi-tab sync.
  */
 
 import {
@@ -151,6 +152,17 @@ export class IndexedDbBpmsStore {
           if ((ev.oldVersion ?? 0) > 0 && (ev.oldVersion ?? 0) < 3) {
             const receiptStore = upgradeTx.objectStore("receipts");
             const allReceiptsReq = receiptStore.getAll();
+            allReceiptsReq.onerror = () => {
+              upgradeAbortError = createStructuredError(
+                "receipt-migration-failed",
+                allReceiptsReq.error?.message || "Failed to read legacy receipts during v3 schema upgrade",
+              );
+              try {
+                upgradeTx.abort();
+              } catch {
+                // Transaction may already be aborting
+              }
+            };
             allReceiptsReq.onsuccess = () => {
               const plan = planReceiptKeyMigration(allReceiptsReq.result ?? []);
               if (!plan.ok) {
