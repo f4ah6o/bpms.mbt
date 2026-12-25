@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>みどり市立図書館 — ブラウザ完結 BPMS (bpms.mbt)</title>
+    <script type="module" crossorigin src="./assets/index-gi2-jc-5.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/vendor-bpmn-BelqZIeE.js">
+    <link rel="modulepreload" crossorigin href="./assets/bpms-core-HMGp07ru.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-C2JWmpD3.css">
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-brand">
+        <span class="brand-badge">bpms.mbt</span>
+        <div>
+          <h1>みどり市立図書館 業務ワークフロー（ブラウザ完結 BPMS）</h1>
+          <p class="header-sub">
+            BPMN 2.0 + MoonBit 状態遷移カーネル + IndexedDB 永続化（サーバ不要）
+          </p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <label class="role-control" for="roleSelect">
+          <span>操作ロール</span>
+          <select id="roleSelect" aria-label="操作ロール"></select>
+        </label>
+        <button id="btnSelfTest" class="btn btn-accent" type="button">▶ 統合検証</button>
+        <button id="btnExport" class="btn btn-secondary" type="button">バックアップ保存</button>
+        <button id="btnImport" class="btn btn-secondary" type="button">バックアップ復元</button>
+        <input id="importFile" type="file" accept="application/json,.json" hidden />
+      </div>
+    </header>
+
+    <section class="notice-strip" aria-label="利用上の注意と体験ガイド">
+      <div class="notice-item">
+        <strong>ローカル実行について:</strong>
+        本アプリのロール切替はブラウザ内のローカル検証・業務体験用であり、組織認証・アクセス制御は提供しません。データと監査ログはブラウザの IndexedDB のみに保存され、メール等の外部通知は行わず画面内の模擬処理として動作します。
+      </div>
+      <div class="notice-item walkthrough-guide">
+        <strong>クイック体験（上下巻の一括予約）:</strong>
+        1) 定義タブから「上下巻の一括予約」の案件を開始 →
+        2) ロールを <code>patron</code> にして予約申込 →
+        3) <code>library.counter</code> で窓口確認（要修正で差戻し、受付で並列分岐） →
+        4) <code>library.upper</code> / <code>library.lower</code> で上下巻をそれぞれ確保 →
+        5) 模擬通知待機（10秒）経過後に <code>library.counter</code> で用意完了案内・窓口貸出を完了。
+      </div>
+    </section>
+
+    <div id="dbErrorBanner" class="alert-banner alert-error" role="alert" hidden>
+      <div class="alert-body">
+        <strong id="dbErrorTitle">データベースを開けませんでした</strong>
+        <p id="dbErrorMessage"></p>
+      </div>
+      <button id="btnRetryDb" class="btn btn-primary" type="button">再試行</button>
+    </div>
+
+    <div id="archiveBanner" class="alert-banner alert-info" role="status" hidden>
+      <div class="alert-body">
+        <strong>以前のサンプルの退避データ</strong>
+        <span id="archiveSummaryText"></span>
+      </div>
+      <div class="alert-actions">
+        <button id="btnExportArchive" class="btn btn-secondary" type="button">退避データをJSON出力</button>
+        <button id="btnPurgeArchive" class="btn btn-danger" type="button">退避データを完全削除</button>
+      </div>
+    </div>
+
+    <div id="statusBanner" class="status-banner" role="status" aria-live="polite" hidden></div>
+    <section id="selfTestReport" class="selftest-panel" hidden></section>
+
+    <nav class="tab-bar" role="tablist" aria-label="メインナビゲーション">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="definitions" type="button">
+        定義・配備 <span id="defCount" class="pill">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="inbox" type="button">
+        作業一覧 <span id="inboxCount" class="pill">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="instances" type="button">
+        案件詳細 <span id="instanceCount" class="pill">0</span>
+      </button>
+    </nav>
+
+    <main class="app-main">
+      <!-- Tab 1: Definitions & Deployment -->
+      <section id="tab-definitions" class="tab-panel active" role="tabpanel">
+        <div class="panel-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>図書館ワークフロー テンプレート</h2>
+              <span class="muted">クリックで下のエディタに読込</span>
+            </div>
+            <div id="templateList" class="template-grid"></div>
+
+            <div class="editor-header">
+              <h3>BPMN 2.0 XML エディタ・配備</h3>
+              <label class="file-upload-btn">
+                .bpmn ファイル読込
+                <input id="bpmnFileInput" type="file" accept=".bpmn,.xml,text/xml,application/xml" hidden />
+              </label>
+            </div>
+            <div class="field-row">
+              <label for="defLabelInput">表示名（任意）</label>
+              <input id="defLabelInput" type="text" placeholder="空欄の場合は BPMN の process name を使用" />
+            </div>
+            <textarea id="xmlInput" rows="12" spellcheck="false" aria-label="BPMN XML エディタ"></textarea>
+            <div class="button-row">
+              <button id="btnValidate" class="btn btn-secondary" type="button">検証のみ</button>
+              <button id="btnDeploy" class="btn btn-primary" type="button">配備する</button>
+            </div>
+            <div id="validationOutput" class="validation-box" hidden></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>プレビューと配備済み定義</h2>
+              <div class="segmented" role="group" aria-label="プレビュー表示形式">
+                <button id="btnPreviewBpmn" class="seg-btn active" type="button">BPMN SVG</button>
+                <button id="btnPreviewFlow" class="seg-btn" type="button">業務フロー</button>
+              </div>
+            </div>
+            <div id="xmlPreviewViewport" class="svg-viewport" aria-label="BPMN プレビュー"></div>
+
+            <h3 class="sub-heading">配備済み定義一覧</h3>
+            <div id="deployedList" class="list-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Work Items / Inbox -->
+      <section id="tab-inbox" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <div class="card-header">
+            <h2>未完了の作業一覧</h2>
+            <span id="inboxRoleHint" class="muted"></span>
+          </div>
+          <div id="workItemList" class="work-grid"></div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Instances & Journal -->
+      <section id="tab-instances" class="tab-panel" role="tabpanel" hidden>
+        <div class="instance-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2>案件一覧</h2>
+            </div>
+            <div id="instanceList" class="list-stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>案件詳細・図面・ローカル監査ログ</h2>
+              <div class="segmented" role="group" aria-label="案件図面表示形式">
+                <button id="btnInstBpmn" class="seg-btn active" type="button">BPMN SVG</button>
+                <button id="btnInstFlow" class="seg-btn" type="button">業務フロー</button>
+              </div>
+            </div>
+            <div id="instanceDetail">
+              <p class="empty-state">左の一覧から案件を選択してください。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Backup Restore Preview Modal -->
+    <div id="restoreModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="restoreModalTitle" hidden>
+      <div class="modal-card">
+        <h2 id="restoreModalTitle">バックアップ復元の確認</h2>
+        <p class="muted">
+          既存データを消去せず、安全な非破壊マージで取り込みます。内容を確認して実行してください。
+        </p>
+        <div id="restorePreviewBody" class="restore-preview"></div>
+        <div class="modal-actions">
+          <button id="btnCancelRestore" class="btn btn-secondary" type="button">キャンセル</button>
+          <button id="btnConfirmRestore" class="btn btn-primary" type="button">復元を実行する</button>
+        </div>
+      </div>
+    </div>
+
+  </body>
+</html>
