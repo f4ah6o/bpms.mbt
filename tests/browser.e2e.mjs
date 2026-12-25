@@ -58,6 +58,32 @@ async function run() {
     await page.goto(url, { waitUntil: "networkidle" });
     await page.waitForSelector('#deployedList [data-action="start-instance"]');
 
+    // Verify 2.5D pixel-art library simulation canvas renders non-blank pixels and toggles play/pause
+    const simMetrics = await page.evaluate(() => {
+      const canvas = document.getElementById("librarySimCanvas");
+      if (!canvas) return null;
+      const ctx = canvas.getContext("2d");
+      const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      let nonTransparent = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] > 0) nonTransparent += 1;
+      }
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        stage: canvas.dataset.simStage,
+        nonTransparent,
+      };
+    });
+    assert.ok(simMetrics && simMetrics.width === 480 && simMetrics.height === 268, "Expected 480x268 2.5D simulation canvas");
+    assert.ok(simMetrics.nonTransparent > 10_000, "Expected rendered 2.5D pixel-art scene");
+    assert.equal(simMetrics.stage, "idle", "Expected initial simulation stage to be idle");
+
+    await page.click("#btnSimTogglePlay");
+    assert.equal(await page.getAttribute("#btnSimTogglePlay", "aria-pressed"), "true");
+    await page.click("#btnSimTogglePlay");
+    assert.equal(await page.getAttribute("#btnSimTogglePlay", "aria-pressed"), "false");
+
     // Verify 4 templates & initial SVG preview
     const templateCount = await page.locator("#templateList .template-card").count();
     assert.equal(templateCount, 4, "Expected 4 library templates");
@@ -87,6 +113,9 @@ async function run() {
     await page.waitForSelector('.work-form[data-form-ref="library.review@1"]');
     await page.click('.work-form button[type="submit"]');
     await page.locator(".work-form").waitFor({ state: "detached" });
+    await page.waitForFunction(
+      () => document.getElementById("librarySimCanvas")?.dataset.simStage === "parallel",
+    );
 
     // 3. library.upper completes reserveUpperVolume
     await page.selectOption("#roleSelect", "library.upper");
@@ -146,6 +175,9 @@ async function run() {
     await page1.click('[data-tab="instances"]');
     await page1.waitForFunction(() =>
       (document.querySelector("#instanceDetail")?.textContent || "").includes("completed"),
+    );
+    await page1.waitForFunction(
+      () => document.getElementById("librarySimCanvas")?.dataset.simStage === "completed",
     );
 
     // 7. Run integrated self-test and confirm production instance count remains 1
