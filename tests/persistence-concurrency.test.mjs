@@ -157,7 +157,7 @@ for (const [label, makeStore] of [
     const firstItem = started.instance.work_items.find((w) => w.status === "open");
     assert.ok(firstItem);
 
-    // 1. Two tabs claim the same task concurrently -> exactly one succeeds
+    // 1. Two tabs observing the same revision claim the same task concurrently -> exactly one succeeds
     const [claimA, claimB] = await Promise.all([
       runtimeA.claimWorkItem({
         instanceId: "case-conc-1",
@@ -165,6 +165,7 @@ for (const [label, makeStore] of [
         actor: "tab-a",
         actorRole: firstItem.candidate_role,
         commandId: "cmd-claim-a",
+        expectedRevision: started.instance.revision,
       }),
       runtimeB.claimWorkItem({
         instanceId: "case-conc-1",
@@ -172,6 +173,7 @@ for (const [label, makeStore] of [
         actor: "tab-b",
         actorRole: firstItem.candidate_role,
         commandId: "cmd-claim-b",
+        expectedRevision: started.instance.revision,
       }),
     ]);
     assert.equal([claimA.ok, claimB.ok].filter(Boolean).length, 1);

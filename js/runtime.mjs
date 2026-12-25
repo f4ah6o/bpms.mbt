@@ -294,7 +294,7 @@ export class BpmsRuntime {
     return { ok: true, replayed: commit.replayed, ...commit.response };
   }
 
-  async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd") }) {
+  async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd"), expectedRevision = null }) {
     const commandPayload = { op: "claim", instanceId, activationId, actor, actorRole };
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
@@ -321,11 +321,12 @@ export class BpmsRuntime {
     if (!inst) {
       return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
     }
+    const targetRev = expectedRevision ?? inst.revision;
     const observedTimeMs = this.clock();
     const plan = invokeKernel({
       op: "claim_work_item",
       snapshot: inst,
-      expected_revision: inst.revision,
+      expected_revision: targetRev,
       activation_id: activationId,
       command_id: commandId,
       actor,
@@ -341,7 +342,7 @@ export class BpmsRuntime {
       commandId,
       payloadHash,
       legacyPayloadHash,
-      expectedRevision: inst.revision,
+      expectedRevision: targetRev,
       nextInstance,
       journalEntry: plan.journal_entry,
       response,
