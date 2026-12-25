@@ -4,7 +4,7 @@
  */
 
 export const PRODUCTION_DB_NAME = "bpms_mbt_v1";
-export const DB_SCHEMA_VERSION = 2;
+export const DB_SCHEMA_VERSION = 3;
 export const PRODUCTION_CHANNEL_NAME = "bpms-mbt-sync";
 
 export const SELFTEST_DB_NAME = "bpms_mbt_selftest_v2";
@@ -14,11 +14,199 @@ export const BACKUP_FORMAT = "bpms.mbt/backup@1";
 export const LEGACY_ARCHIVE_FORMAT = "bpms.mbt/legacy-archive@1";
 
 export const MIGRATION_META_KEY = "migration_v2";
+export const MIGRATION_V3_META_KEY = "migration_v3_receipt_keys";
 export const DEFINITION_VERSION_SEQ_PREFIX = "def_version_seq::";
 export const QUARANTINE_REASON = "previous-sample-fingerprint-match";
 
 export function makeDefinitionSeqKey(processId) {
   return `${DEFINITION_VERSION_SEQ_PREFIX}${processId}`;
+}
+
+/**
+ * Unambiguously encodes a `(instanceId, commandId)` pair as a JSON 2-string array.
+ * Rejects non-string or empty IDs rather than silently producing ambiguous keys.
+ */
+export function makeReceiptKey(instanceId, commandId) {
+  if (
+    typeof instanceId !== "string" ||
+    instanceId.length === 0 ||
+    typeof commandId !== "string" ||
+    commandId.length === 0
+  ) {
+    throw createStructuredError(
+      "invalid-receipt-key",
+      "Receipt instanceId and commandId must be non-empty strings",
+      {
+        instanceIdType: typeof instanceId,
+        commandIdType: typeof commandId,
+      },
+    );
+  }
+  return JSON.stringify([instanceId, commandId]);
+}
+
+/**
+ * Decodes a canonical JSON 2-string array receipt key.
+ * Returns `null` for legacy `instanceId::commandId` keys or any non-canonical format.
+ */
+export function parseReceiptKey(key) {
+  if (typeof key !== "string" || !key.startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      return { instanceId: parsed[0], commandId: parsed[1] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies that a stored receipt record's own `instanceId` and `commandId` match
+ * the requested pair verbatim so cross-instance receipt leakage is impossible.
+ */
+export function matchesReceiptIdentity(record, instanceId, commandId) {
+  return (
+    isPlainObject(record) &&
+    typeof record.instanceId === "string" &&
+    typeof record.commandId === "string" &&
+    record.instanceId === instanceId &&
+    record.commandId === commandId
+  );
+}
+
+/**
+ * Pure planner for migrating legacy receipt keys to canonical JSON 2-string array keys.
+ * Reconstructs every key strictly from `record.instanceId` and `record.commandId`
+ * (never splitting `record.key`). Rejects missing identities, key/identity mismatches,
+ * and distinct conflicting receipts for the same pair without overwriting or fabricating data.
+ */
+export function planReceiptKeyMigration(rawReceipts) {
+  const diagnostics = [];
+  const byNewKey = new Map();
+  const serializedByNewKey = new Map();
+  const keysToDelete = new Set();
+  let migratedCount = 0;
+  let unchangedCount = 0;
+
+  for (let i = 0; i < (rawReceipts ?? []).length; i += 1) {
+    const rec = rawReceipts[i];
+    if (!isPlainObject(rec)) {
+      diagnostics.push({
+        code: "receipt-invalid-record",
+        index: i,
+        key: null,
+        reason: `receipts[${i}] must be a plain object`,
+      });
+      continue;
+    }
+    if (
+      typeof rec.instanceId !== "string" ||
+      rec.instanceId.length === 0 ||
+      typeof rec.commandId !== "string" ||
+      rec.commandId.length === 0
+    ) {
+      diagnostics.push({
+        code: "receipt-missing-identity",
+        index: i,
+        key: typeof rec.key === "string" ? rec.key : null,
+        reason: `receipts[${i}] is missing non-empty string instanceId or commandId`,
+      });
+      continue;
+    }
+
+    const canonicalKey = makeReceiptKey(rec.instanceId, rec.commandId);
+    const legacyKey = `${rec.instanceId}::${rec.commandId}`;
+    const existingKey = rec.key;
+
+    if (existingKey !== undefined) {
+      if (typeof existingKey !== "string" || existingKey.length === 0) {
+        diagnostics.push({
+          code: "receipt-invalid-key",
+          index: i,
+          key: existingKey,
+          instanceId: rec.instanceId,
+          commandId: rec.commandId,
+          reason: `receipts[${i}] has non-string or empty key`,
+        });
+        continue;
+      }
+      const parsed = parseReceiptKey(existingKey);
+      if (parsed && (parsed.instanceId !== rec.instanceId || parsed.commandId !== rec.commandId)) {
+        diagnostics.push({
+          code: "receipt-key-identity-mismatch",
+          index: i,
+          key: existingKey,
+          instanceId: rec.instanceId,
+          commandId: rec.commandId,
+          reason: `receipts[${i}] canonical key ${existingKey} disagrees with stored (instanceId=${rec.instanceId}, commandId=${rec.commandId})`,
+        });
+        continue;
+      }
+      if (existingKey !== canonicalKey && existingKey !== legacyKey) {
+        diagnostics.push({
+          code: "receipt-key-unexpected-format",
+          index: i,
+          key: existingKey,
+          instanceId: rec.instanceId,
+          commandId: rec.commandId,
+          reason: `receipts[${i}] key "${existingKey}" does not match canonical or legacy encoding for (${rec.instanceId}, ${rec.commandId})`,
+        });
+        continue;
+      }
+    }
+
+    const normalized = {
+      ...structuredClone(rec),
+      key: canonicalKey,
+    };
+    const serialized = canonicalJson(normalized);
+
+    if (byNewKey.has(canonicalKey)) {
+      if (serializedByNewKey.get(canonicalKey) !== serialized) {
+        diagnostics.push({
+          code: "receipt-duplicate-conflict",
+          index: i,
+          key: canonicalKey,
+          instanceId: rec.instanceId,
+          commandId: rec.commandId,
+          reason: `Conflicting receipts exist for (${rec.instanceId}, ${rec.commandId}); refusing to overwrite`,
+        });
+        continue;
+      }
+      if (typeof existingKey === "string" && existingKey !== canonicalKey) {
+        keysToDelete.add(existingKey);
+        migratedCount += 1;
+      }
+      continue;
+    }
+
+    byNewKey.set(canonicalKey, normalized);
+    serializedByNewKey.set(canonicalKey, serialized);
+    if (typeof existingKey === "string" && existingKey !== canonicalKey) {
+      keysToDelete.add(existingKey);
+      migratedCount += 1;
+    } else if (existingKey === canonicalKey) {
+      unchangedCount += 1;
+    } else {
+      migratedCount += 1;
+    }
+  }
+
+  return {
+    ok: diagnostics.length === 0,
+    diagnostics,
+    records: Array.from(byNewKey.values()),
+    keysToDelete: Array.from(keysToDelete),
+    migratedCount,
+    unchangedCount,
+  };
 }
 
 /**
@@ -271,7 +459,12 @@ export function computeSnapshotFingerprint(snapshot) {
     .map((t) => `${t.key ?? `${t.instance_id}::${t.timer_id}`}:${t.status}:${t.due_at_ms}`)
     .sort();
   const receiptKeys = (snapshot.receipts ?? [])
-    .map((r) => r.key ?? `${r.instanceId}::${r.commandId}`)
+    .map((r) => {
+      if (typeof r?.instanceId === "string" && r.instanceId.length > 0 && typeof r?.commandId === "string" && r.commandId.length > 0) {
+        return makeReceiptKey(r.instanceId, r.commandId);
+      }
+      return typeof r?.key === "string" ? r.key : "";
+    })
     .sort();
   const journalKeys = (snapshot.journal ?? [])
     .map((j) => j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`)
@@ -611,8 +804,38 @@ export async function inspectBackupBundle(
         continue;
       }
       const normalized = structuredClone(rec);
-      if (storeName === "receipts" && !normalized.key && normalized.instanceId && normalized.commandId) {
-        normalized.key = `${normalized.instanceId}::${normalized.commandId}`;
+      if (storeName === "receipts") {
+        if (
+          typeof normalized.instanceId !== "string" ||
+          normalized.instanceId.length === 0 ||
+          typeof normalized.commandId !== "string" ||
+          normalized.commandId.length === 0
+        ) {
+          errors.push(`receipts[${i}] must include non-empty string "instanceId" and "commandId"`);
+          continue;
+        }
+        const canonicalKey = makeReceiptKey(normalized.instanceId, normalized.commandId);
+        const legacyKey = `${normalized.instanceId}::${normalized.commandId}`;
+        if (normalized.key !== undefined) {
+          if (typeof normalized.key !== "string" || normalized.key.length === 0) {
+            errors.push(`receipts[${i}] has invalid "key"`);
+            continue;
+          }
+          const parsed = parseReceiptKey(normalized.key);
+          if (parsed && (parsed.instanceId !== normalized.instanceId || parsed.commandId !== normalized.commandId)) {
+            errors.push(
+              `receipts[${i}] key ${normalized.key} disagrees with (${normalized.instanceId}, ${normalized.commandId})`,
+            );
+            continue;
+          }
+          if (normalized.key !== canonicalKey && normalized.key !== legacyKey) {
+            errors.push(
+              `receipts[${i}] key "${normalized.key}" does not match (${normalized.instanceId}, ${normalized.commandId})`,
+            );
+            continue;
+          }
+        }
+        normalized.key = canonicalKey;
       }
       if (
         storeName === "journal" &&
@@ -635,12 +858,6 @@ export async function inspectBackupBundle(
       if (storeName === "instances" && typeof normalized.definition_version_id !== "string") {
         errors.push(`instances[${i}] (${id}) is missing string "definition_version_id"`);
         continue;
-      }
-      if (storeName === "receipts") {
-        if (typeof normalized.instanceId !== "string" || typeof normalized.commandId !== "string") {
-          errors.push(`receipts[${i}] (${id}) must include string "instanceId" and "commandId"`);
-          continue;
-        }
       }
       if (storeName === "journal" && typeof normalized.instance_id !== "string") {
         errors.push(`journal[${i}] (${id}) is missing string "instance_id"`);
@@ -734,8 +951,19 @@ export async function inspectBackupBundle(
   for (const storeName of ACTIVE_STORES) {
     const existingById = new Map();
     for (const rec of currentSnapshot?.[storeName] ?? []) {
-      const id = getRecordPrimaryKey(storeName, rec);
-      if (id) existingById.set(id, rec);
+      if (
+        storeName === "receipts" &&
+        typeof rec?.instanceId === "string" &&
+        rec.instanceId.length > 0 &&
+        typeof rec?.commandId === "string" &&
+        rec.commandId.length > 0
+      ) {
+        const canonicalId = makeReceiptKey(rec.instanceId, rec.commandId);
+        existingById.set(canonicalId, { ...rec, key: canonicalId });
+      } else {
+        const id = getRecordPrimaryKey(storeName, rec);
+        if (id) existingById.set(id, rec);
+      }
     }
     for (const incoming of classification.activeRecords[storeName]) {
       const id = getRecordPrimaryKey(storeName, incoming);
@@ -906,9 +1134,56 @@ export class MemoryBpmsStore {
   }
 
   async getReceipt(instanceId, commandId) {
-    const key = `${instanceId}::${commandId}`;
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return null;
+    }
+    const key = makeReceiptKey(instanceId, commandId);
     const rec = this.receipts.get(key);
-    return rec ? structuredClone(rec) : null;
+    if (matchesReceiptIdentity(rec, instanceId, commandId)) {
+      return structuredClone(rec);
+    }
+    // Safe fallback for unmigrated legacy records: always verify stored pair matches verbatim
+    const legacyRec = this.receipts.get(`${instanceId}::${commandId}`);
+    if (matchesReceiptIdentity(legacyRec, instanceId, commandId)) {
+      return structuredClone(legacyRec);
+    }
+    return null;
+  }
+
+  async migrateReceiptKeys() {
+    const plan = planReceiptKeyMigration(Array.from(this.receipts.values()));
+    if (!plan.ok) {
+      throw createStructuredError(
+        "receipt-migration-failed",
+        `Failed to migrate legacy receipt keys: ${plan.diagnostics.map((d) => d.reason).join("; ")}`,
+        { diagnostics: plan.diagnostics },
+      );
+    }
+    for (const oldKey of plan.keysToDelete) {
+      this.receipts.delete(oldKey);
+    }
+    for (const rec of plan.records) {
+      this.receipts.set(rec.key, structuredClone(rec));
+    }
+    const metaRecord = {
+      key: MIGRATION_V3_META_KEY,
+      status: "completed",
+      schemaVersion: DB_SCHEMA_VERSION,
+      migratedCount: plan.migratedCount,
+      unchangedCount: plan.unchangedCount,
+      updatedAtMs: Date.now(),
+    };
+    this.meta.set(MIGRATION_V3_META_KEY, metaRecord);
+    return {
+      migrated: plan.migratedCount > 0,
+      migratedCount: plan.migratedCount,
+      unchangedCount: plan.unchangedCount,
+    };
   }
 
   async getJournal(instanceId) {
@@ -940,6 +1215,10 @@ export class MemoryBpmsStore {
   }
 
   async runMigration({ initialDefinition = null, testLegacyDigests = undefined } = {}) {
+    const v3Meta = await this.getMeta(MIGRATION_V3_META_KEY);
+    if (v3Meta?.status !== "completed" && this.receipts.size > 0) {
+      await this.migrateReceiptKeys();
+    }
     const existingMeta = await this.getMeta(MIGRATION_META_KEY);
     if (existingMeta?.status === "completed") {
       return {
@@ -990,7 +1269,10 @@ export class MemoryBpmsStore {
       this.timers.delete(t.key);
     }
     for (const r of classification.archivedRecords.receipts) {
-      this.receipts.delete(r.key ?? `${r.instanceId}::${r.commandId}`);
+      if (typeof r.key === "string") this.receipts.delete(r.key);
+      if (typeof r.instanceId === "string" && r.instanceId.length > 0 && typeof r.commandId === "string" && r.commandId.length > 0) {
+        this.receipts.delete(makeReceiptKey(r.instanceId, r.commandId));
+      }
     }
     for (const j of classification.archivedRecords.journal) {
       this.journal.delete(j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`);
@@ -1045,8 +1327,26 @@ export class MemoryBpmsStore {
     journalEntry,
     response,
   }) {
-    const receiptKey = `${instanceId}::${commandId}`;
-    const existingReceipt = this.receipts.get(receiptKey);
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return {
+        ok: false,
+        error_code: "invalid-input",
+        error_message: "instanceId and commandId must be non-empty strings",
+      };
+    }
+    const receiptKey = makeReceiptKey(instanceId, commandId);
+    const rawExisting = this.receipts.get(receiptKey);
+    const legacyExisting = this.receipts.get(`${instanceId}::${commandId}`);
+    const existingReceipt = matchesReceiptIdentity(rawExisting, instanceId, commandId)
+      ? rawExisting
+      : matchesReceiptIdentity(legacyExisting, instanceId, commandId)
+        ? legacyExisting
+        : null;
     if (existingReceipt) {
       if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
         return {

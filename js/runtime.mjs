@@ -345,6 +345,18 @@ export class BpmsRuntime {
     actor = "local-user",
     variables = {},
   }) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return {
+        ok: false,
+        error_code: "invalid-input",
+        error_message: "instanceId and commandId must be non-empty strings",
+      };
+    }
     const varsSnap = snapshotJsonObject(variables, "variables");
     if (!varsSnap.ok) {
       return {
@@ -430,6 +442,18 @@ export class BpmsRuntime {
   }
 
   async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd"), expectedRevision = null }) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return {
+        ok: false,
+        error_code: "invalid-input",
+        error_message: "instanceId and commandId must be non-empty strings",
+      };
+    }
     const commandPayload = deepFreeze({ op: "claim", instanceId, activationId, actor, actorRole });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
@@ -495,6 +519,18 @@ export class BpmsRuntime {
     commandId = makeId("cmd"),
     expectedRevision = null,
   }) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return {
+        ok: false,
+        error_code: "invalid-input",
+        error_message: "instanceId and commandId must be non-empty strings",
+      };
+    }
     const inputSnap = snapshotJsonObject(input, "input");
     if (!inputSnap.ok) {
       return {
