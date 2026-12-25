@@ -1,0 +1,670 @@
+/**
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v2).
+ *
+ * Maintains `bpms_mbt_v1` at physical version 2 so v1-pinned clients cannot
+ * overwrite migrated state, adds `meta` and `archivedLegacy` stores, and executes
+ * all state commits, migrations, and safe backup restores inside single atomic
+ * readwrite transactions with BroadcastChannel multi-tab sync.
+ */
+
+import {
+  ACTIVE_STORES,
+  ALL_STORES,
+  BACKUP_FORMAT,
+  DB_SCHEMA_VERSION,
+  MIGRATION_META_KEY,
+  PRODUCTION_CHANNEL_NAME,
+  PRODUCTION_DB_NAME,
+  QUARANTINE_REASON,
+  buildArchiveEntries,
+  buildLegacyArchiveExport,
+  classifySnapshotForQuarantine,
+  computeDefinitionDigests,
+  computeSnapshotFingerprint,
+  createEmptyCounts,
+  createStructuredError,
+  inspectBackupBundle,
+  resolveInitialLibraryDeployment,
+  resolveLegacyDigestSet,
+  sha256HexUtf8,
+  summarizeArchivedEntries,
+} from "./store-contract.mjs";
+
+function reqPromise(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+  });
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? createStructuredError("tx-aborted", "IndexedDB transaction aborted"));
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction error"));
+  });
+}
+
+export class IndexedDbBpmsStore {
+  constructor({
+    dbName = PRODUCTION_DB_NAME,
+    channelName = PRODUCTION_CHANNEL_NAME,
+    onBlocked = null,
+    onVersionChange = null,
+  } = {}) {
+    this.dbName = dbName;
+    this.channelName = channelName;
+    this.onBlocked = onBlocked;
+    this.onVersionChange = onVersionChange;
+    this.dbPromise = null;
+    this.channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null;
+  }
+
+  open() {
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const req = indexedDB.open(this.dbName, DB_SCHEMA_VERSION);
+
+      req.onblocked = () => {
+        const err = createStructuredError(
+          "db-blocked",
+          "他のタブで旧バージョンの接続が開いているためデータベースを更新できません。他のタブを閉じて再試行してください。",
+        );
+        try {
+          this.onBlocked?.(err);
+        } catch {
+          // Ignore callback error
+        }
+        if (!settled) {
+          settled = true;
+          this.dbPromise = null;
+          reject(err);
+        }
+      };
+
+      req.onupgradeneeded = (ev) => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("definitions")) {
+          db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+        }
+        if (!db.objectStoreNames.contains("instances")) {
+          db.createObjectStore("instances", { keyPath: "instance_id" });
+        }
+        if (!db.objectStoreNames.contains("workItems")) {
+          const ws = db.createObjectStore("workItems", { keyPath: "key" });
+          ws.createIndex("by_instance", "instance_id", { unique: false });
+          ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+        }
+        if (!db.objectStoreNames.contains("timers")) {
+          const ts = db.createObjectStore("timers", { keyPath: "key" });
+          ts.createIndex("by_instance", "instance_id", { unique: false });
+          ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+        }
+        if (!db.objectStoreNames.contains("receipts")) {
+          db.createObjectStore("receipts", { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains("journal")) {
+          const js = db.createObjectStore("journal", { keyPath: "key" });
+          js.createIndex("by_instance", "instance_id", { unique: false });
+        }
+        if (!db.objectStoreNames.contains("meta")) {
+          db.createObjectStore("meta", { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains("archivedLegacy")) {
+          const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+          as.createIndex("by_store", "store", { unique: false });
+        }
+
+        // Mark migration as pending inside schema upgrade so interrupted migrations retry safely
+        const upgradeTx = req.transaction;
+        if (upgradeTx) {
+          const metaStore = upgradeTx.objectStore("meta");
+          const getReq = metaStore.get(MIGRATION_META_KEY);
+          getReq.onsuccess = () => {
+            if (!getReq.result) {
+              metaStore.put({
+                key: MIGRATION_META_KEY,
+                status: "pending",
+                schemaVersion: DB_SCHEMA_VERSION,
+                fromVersion: ev.oldVersion ?? 0,
+                initialDeployDone: false,
+                updatedAtMs: Date.now(),
+              });
+            }
+          };
+        }
+      };
+
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          this.dbPromise = null;
+          try {
+            this.onVersionChange?.();
+          } catch {
+            // Ignore callback error
+          }
+        };
+        if (!settled) {
+          settled = true;
+          resolve(db);
+        } else {
+          db.close();
+        }
+      };
+
+      req.onerror = () => {
+        const rawErr = req.error ?? new Error("Failed to open IndexedDB");
+        let wrapped = rawErr;
+        if (rawErr?.name === "VersionError") {
+          wrapped = createStructuredError(
+            "db-version-too-new",
+            "このブラウザにはより新しいスキーマ版のデータベースが存在するため、保護のため初期化せずに停止しました。",
+          );
+        }
+        if (!settled) {
+          settled = true;
+          this.dbPromise = null;
+          reject(wrapped);
+        }
+      };
+    });
+    return this.dbPromise;
+  }
+
+  async close() {
+    if (this.dbPromise) {
+      try {
+        const db = await this.dbPromise;
+        db.close();
+      } catch {
+        // Ignore if open failed
+      }
+      this.dbPromise = null;
+    }
+    try {
+      this.channel?.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  notify(kind, detail = {}) {
+    try {
+      this.channel?.postMessage({ kind, detail, ts: Date.now() });
+    } catch {
+      // Ignore closed channel
+    }
+  }
+
+  onSync(listener) {
+    if (!this.channel) return () => {};
+    const handler = (ev) => listener(ev.data);
+    this.channel.addEventListener("message", handler);
+    return () => this.channel.removeEventListener("message", handler);
+  }
+
+  async _readActiveSnapshot(db) {
+    const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const [definitions, instances, workItems, timers, receipts, journal] = await Promise.all([
+      reqPromise(tx.objectStore("definitions").getAll()),
+      reqPromise(tx.objectStore("instances").getAll()),
+      reqPromise(tx.objectStore("workItems").getAll()),
+      reqPromise(tx.objectStore("timers").getAll()),
+      reqPromise(tx.objectStore("receipts").getAll()),
+      reqPromise(tx.objectStore("journal").getAll()),
+    ]);
+    await txDone(tx);
+    return { definitions, instances, workItems, timers, receipts, journal };
+  }
+
+  async getMeta(key) {
+    const db = await this.open();
+    const tx = db.transaction(["meta"], "readonly");
+    const rec = await reqPromise(tx.objectStore("meta").get(key));
+    await txDone(tx);
+    return rec ?? null;
+  }
+
+  /**
+   * Two-phase atomic migration:
+   *   Phase 1 (outside write tx): read state, recompute raw UTF-8 SHA-256 of every XML,
+   *     classify records strictly by exact IDs, and resolve initial library deployment.
+   *   Phase 2 (single readwrite tx over all 8 stores): re-verify meta & snapshot fingerprint,
+   *     quarantine matching records, deploy initial definition once, and mark migration completed.
+   *   BroadcastChannel notification fires only after commit completes.
+   */
+  async runMigration({
+    initialDefinition = null,
+    testLegacyDigests = undefined,
+    beforeCommitHook = null,
+  } = {}) {
+    const db = await this.open();
+    const legacyDigestSet = resolveLegacyDigestSet(testLegacyDigests);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const existingMeta = await this.getMeta(MIGRATION_META_KEY);
+      if (existingMeta?.status === "completed") {
+        return {
+          migrated: false,
+          alreadyCompleted: true,
+          archivedCounts: existingMeta.archivedCounts ?? createEmptyCounts(),
+          initialDeployAction: "already-completed",
+          initialDefinitionVersionId: existingMeta.initialDefinitionVersionId ?? null,
+        };
+      }
+
+      // Phase 1: read-only snapshot & async SHA-256 verification outside write tx
+      const snapshot = await this._readActiveSnapshot(db);
+      const expectedFingerprint = computeSnapshotFingerprint(snapshot);
+      const { digestByDefId, unverifiableIds } = await computeDefinitionDigests(snapshot.definitions);
+      const classification = classifySnapshotForQuarantine(
+        snapshot,
+        digestByDefId,
+        legacyDigestSet,
+        unverifiableIds,
+      );
+
+      let deployPlan = { action: "none", definition: null };
+      if (initialDefinition && !existingMeta?.initialDeployDone) {
+        const initialDigest = await sha256HexUtf8(initialDefinition.xml);
+        deployPlan = resolveInitialLibraryDeployment({
+          initialDef: initialDefinition,
+          initialDigest,
+          existingDefinitions: classification.activeRecords.definitions,
+          existingDigestByDefId: digestByDefId,
+        });
+      }
+
+      const nowMs = Date.now();
+      const archiveEntries = buildArchiveEntries(classification.archivedRecords, nowMs, QUARANTINE_REASON);
+
+      // Phase 2: single atomic readwrite transaction across all 8 stores
+      const tx = db.transaction(ALL_STORES, "readwrite");
+      const metaStore = tx.objectStore("meta");
+      const defStore = tx.objectStore("definitions");
+      const instStore = tx.objectStore("instances");
+      const workStore = tx.objectStore("workItems");
+      const timerStore = tx.objectStore("timers");
+      const receiptStore = tx.objectStore("receipts");
+      const journalStore = tx.objectStore("journal");
+      const archiveStore = tx.objectStore("archivedLegacy");
+
+      const currentMeta = await reqPromise(metaStore.get(MIGRATION_META_KEY));
+      if (currentMeta?.status === "completed") {
+        await txDone(tx);
+        return {
+          migrated: false,
+          alreadyCompleted: true,
+          archivedCounts: currentMeta.archivedCounts ?? createEmptyCounts(),
+          initialDeployAction: "already-completed",
+          initialDefinitionVersionId: currentMeta.initialDefinitionVersionId ?? null,
+        };
+      }
+
+      // Re-verify live snapshot matches Phase 1 before mutating
+      const [liveDefs, liveInsts, liveReceipts, liveJournal] = await Promise.all([
+        reqPromise(defStore.getAll()),
+        reqPromise(instStore.getAll()),
+        reqPromise(receiptStore.getAll()),
+        reqPromise(journalStore.getAll()),
+      ]);
+      const liveFingerprint = computeSnapshotFingerprint({
+        definitions: liveDefs,
+        instances: liveInsts,
+        receipts: liveReceipts,
+        journal: liveJournal,
+      });
+
+      if (liveFingerprint !== expectedFingerprint) {
+        tx.abort();
+        try {
+          await txDone(tx);
+        } catch {
+          // Expected abort on concurrent change; retry
+        }
+        continue;
+      }
+
+      // Write quarantined records into archivedLegacy
+      for (const entry of archiveEntries) {
+        archiveStore.put(entry);
+      }
+
+      // Delete exact quarantined keys from active stores (never prefix matching)
+      for (const def of classification.archivedRecords.definitions) {
+        defStore.delete(def.definitionVersionId);
+      }
+      for (const inst of classification.archivedRecords.instances) {
+        instStore.delete(inst.instance_id);
+      }
+      for (const w of classification.archivedRecords.workItems) {
+        workStore.delete(w.key);
+      }
+      for (const t of classification.archivedRecords.timers) {
+        timerStore.delete(t.key);
+      }
+      for (const r of classification.archivedRecords.receipts) {
+        receiptStore.delete(r.key ?? `${r.instanceId}::${r.commandId}`);
+      }
+      for (const j of classification.archivedRecords.journal) {
+        journalStore.delete(j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`);
+      }
+
+      if (deployPlan.action === "deploy" || deployPlan.action === "deploy-renamed") {
+        defStore.put(deployPlan.definition);
+      }
+
+      metaStore.put({
+        key: MIGRATION_META_KEY,
+        status: "completed",
+        schemaVersion: DB_SCHEMA_VERSION,
+        initialDeployDone: true,
+        migratedAtMs: nowMs,
+        archivedCounts: classification.archivedCounts,
+        initialDefinitionVersionId: deployPlan.definition?.definitionVersionId ?? null,
+      });
+
+      if (typeof beforeCommitHook === "function") {
+        beforeCommitHook(tx);
+      }
+
+      await txDone(tx);
+      this.notify("migration-completed", {
+        archivedDefinitions: classification.archivedCounts.definitions,
+        archivedInstances: classification.archivedCounts.instances,
+      });
+
+      return {
+        migrated: true,
+        alreadyCompleted: false,
+        archivedCounts: classification.archivedCounts,
+        initialDeployAction: deployPlan.action,
+        initialDefinitionVersionId: deployPlan.definition?.definitionVersionId ?? null,
+      };
+    }
+
+    throw createStructuredError(
+      "migration-conflict",
+      "Concurrent storage updates prevented migration from completing after retries",
+    );
+  }
+
+  async getArchivedSummary() {
+    const db = await this.open();
+    const tx = db.transaction(["archivedLegacy"], "readonly");
+    const entries = await reqPromise(tx.objectStore("archivedLegacy").getAll());
+    await txDone(tx);
+    return summarizeArchivedEntries(entries);
+  }
+
+  async exportArchivedLegacy() {
+    const db = await this.open();
+    const tx = db.transaction(["archivedLegacy"], "readonly");
+    const entries = await reqPromise(tx.objectStore("archivedLegacy").getAll());
+    await txDone(tx);
+    return buildLegacyArchiveExport(entries);
+  }
+
+  async purgeArchivedLegacy() {
+    const db = await this.open();
+    const tx = db.transaction(["archivedLegacy"], "readwrite");
+    const store = tx.objectStore("archivedLegacy");
+    const keys = await reqPromise(store.getAllKeys());
+    store.clear();
+    await txDone(tx);
+    this.notify("archive-purged", { count: keys.length });
+    return { purged: keys.length };
+  }
+
+  async putDefinition(defRecord) {
+    const db = await this.open();
+    const tx = db.transaction(["definitions"], "readwrite");
+    tx.objectStore("definitions").put(defRecord);
+    await txDone(tx);
+    this.notify("definition-deployed", { definitionVersionId: defRecord.definitionVersionId });
+    return defRecord;
+  }
+
+  async getDefinition(definitionVersionId) {
+    const db = await this.open();
+    const tx = db.transaction(["definitions"], "readonly");
+    return (await reqPromise(tx.objectStore("definitions").get(definitionVersionId))) ?? null;
+  }
+
+  async deleteDefinition(definitionVersionId) {
+    const db = await this.open();
+    const tx = db.transaction(["definitions"], "readwrite");
+    tx.objectStore("definitions").delete(definitionVersionId);
+    await txDone(tx);
+    this.notify("definition-deleted", { definitionVersionId });
+  }
+
+  async listDefinitions() {
+    const db = await this.open();
+    const tx = db.transaction(["definitions"], "readonly");
+    const all = await reqPromise(tx.objectStore("definitions").getAll());
+    return all.sort((a, b) => (b.deployedAtMs ?? 0) - (a.deployedAtMs ?? 0));
+  }
+
+  async getInstance(instanceId) {
+    const db = await this.open();
+    const tx = db.transaction(["instances"], "readonly");
+    return (await reqPromise(tx.objectStore("instances").get(instanceId))) ?? null;
+  }
+
+  async listInstances() {
+    const db = await this.open();
+    const tx = db.transaction(["instances"], "readonly");
+    const all = await reqPromise(tx.objectStore("instances").getAll());
+    return all.sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  }
+
+  async listWorkItems({ role = null, status = null } = {}) {
+    const db = await this.open();
+    const tx = db.transaction(["workItems"], "readonly");
+    const all = await reqPromise(tx.objectStore("workItems").getAll());
+    return all
+      .filter((w) => (!role || role === "admin" || w.candidate_role === role) && (!status || w.status === status))
+      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
+  }
+
+  async listPendingTimers(nowMs = Infinity) {
+    const db = await this.open();
+    const tx = db.transaction(["timers"], "readonly");
+    const all = await reqPromise(tx.objectStore("timers").getAll());
+    return all
+      .filter((t) => t.status === "pending" && t.due_at_ms <= nowMs)
+      .sort((a, b) => a.due_at_ms - b.due_at_ms || a.timer_id.localeCompare(b.timer_id));
+  }
+
+  async getReceipt(instanceId, commandId) {
+    const db = await this.open();
+    const tx = db.transaction(["receipts"], "readonly");
+    return (await reqPromise(tx.objectStore("receipts").get(`${instanceId}::${commandId}`))) ?? null;
+  }
+
+  async getJournal(instanceId) {
+    const db = await this.open();
+    const tx = db.transaction(["journal"], "readonly");
+    const idx = tx.objectStore("journal").index("by_instance");
+    const all = await reqPromise(idx.getAll(instanceId));
+    return all.sort((a, b) => a.revision - b.revision);
+  }
+
+  async commitPlan({ instanceId, commandId, payloadHash, expectedRevision, nextInstance, journalEntry, response }) {
+    const db = await this.open();
+    const receiptKey = `${instanceId}::${commandId}`;
+    const tx = db.transaction(["instances", "workItems", "timers", "receipts", "journal"], "readwrite");
+    const instStore = tx.objectStore("instances");
+    const workStore = tx.objectStore("workItems");
+    const timerStore = tx.objectStore("timers");
+    const receiptStore = tx.objectStore("receipts");
+    const journalStore = tx.objectStore("journal");
+
+    const existingReceipt = await reqPromise(receiptStore.get(receiptKey));
+    if (existingReceipt) {
+      await txDone(tx);
+      if (existingReceipt.payloadHash !== payloadHash) {
+        return {
+          ok: false,
+          error_code: "command-id-conflict",
+          error_message: `Command ID ${commandId} reused with different payload`,
+        };
+      }
+      return { ok: true, replayed: true, response: existingReceipt.response };
+    }
+
+    const current = await reqPromise(instStore.get(instanceId));
+    const actualRev = current ? current.revision : 0;
+    if (actualRev !== expectedRevision) {
+      tx.abort();
+      try {
+        await txDone(tx);
+      } catch {
+        // Expected abort on optimistic concurrency conflict
+      }
+      return {
+        ok: false,
+        error_code: "revision-conflict",
+        error_message: `Revision mismatch: expected ${expectedRevision}, actual ${actualRev}`,
+      };
+    }
+
+    instStore.put(nextInstance);
+
+    const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(instanceId));
+    for (const k of oldWorkKeys) workStore.delete(k);
+    for (const item of nextInstance.work_items) {
+      workStore.put({ ...item, key: `${instanceId}::${item.activation_id}` });
+    }
+
+    const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(instanceId));
+    for (const k of oldTimerKeys) timerStore.delete(k);
+    for (const tmr of nextInstance.timers) {
+      timerStore.put({ ...tmr, key: `${instanceId}::${tmr.timer_id}` });
+    }
+
+    if (journalEntry) {
+      journalStore.put({
+        ...journalEntry,
+        key: `${instanceId}::${String(journalEntry.revision).padStart(8, "0")}`,
+      });
+    }
+
+    receiptStore.put({
+      key: receiptKey,
+      instanceId,
+      commandId,
+      payloadHash,
+      state: "completed",
+      response,
+    });
+
+    await txDone(tx);
+    this.notify("instance-updated", { instanceId, revision: nextInstance.revision });
+    return { ok: true, replayed: false, response };
+  }
+
+  /**
+   * Exports active stores only (excludes `archivedLegacy` and `meta`).
+   */
+  async exportBackup() {
+    const db = await this.open();
+    const tx = db.transaction(ACTIVE_STORES, "readonly");
+    const [definitions, instances, receipts, journal] = await Promise.all([
+      reqPromise(tx.objectStore("definitions").getAll()),
+      reqPromise(tx.objectStore("instances").getAll()),
+      reqPromise(tx.objectStore("receipts").getAll()),
+      reqPromise(tx.objectStore("journal").getAll()),
+    ]);
+    await txDone(tx);
+    return {
+      format: BACKUP_FORMAT,
+      exportedAtMs: Date.now(),
+      definitions,
+      instances,
+      receipts,
+      journal,
+    };
+  }
+
+  async inspectBackup(bundle, options = {}) {
+    const db = await this.open();
+    const currentSnapshot = await this._readActiveSnapshot(db);
+    const tx = db.transaction(["archivedLegacy"], "readonly");
+    const archivedKeys = await reqPromise(tx.objectStore("archivedLegacy").getAllKeys());
+    await txDone(tx);
+    return inspectBackupBundle(bundle, currentSnapshot, {
+      currentArchivedKeys: new Set(archivedKeys),
+      testLegacyDigests: options.testLegacyDigests,
+    });
+  }
+
+  /**
+   * Non-destructive, atomic merge restore of `bpms.mbt/backup@1`.
+   * Classifies previous-sample records into `archivedLegacy` without clearing active stores.
+   */
+  async importBackup(bundle, options = {}) {
+    const inspection = await this.inspectBackup(bundle, options);
+    if (!inspection.ok) {
+      throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
+    }
+
+    const db = await this.open();
+    const { activeUpserts, archiveEntries } = inspection.plan;
+    const tx = db.transaction(ALL_STORES, "readwrite");
+
+    for (const def of activeUpserts.definitions) {
+      tx.objectStore("definitions").put(def);
+    }
+    for (const inst of activeUpserts.instances) {
+      tx.objectStore("instances").put(inst);
+    }
+    for (const w of activeUpserts.workItems) {
+      tx.objectStore("workItems").put(w);
+    }
+    for (const t of activeUpserts.timers) {
+      tx.objectStore("timers").put(t);
+    }
+    for (const r of activeUpserts.receipts) {
+      tx.objectStore("receipts").put(r);
+    }
+    for (const j of activeUpserts.journal) {
+      tx.objectStore("journal").put(j);
+    }
+    for (const entry of archiveEntries) {
+      tx.objectStore("archivedLegacy").put(entry);
+    }
+
+    await txDone(tx);
+    this.notify("backup-imported", {
+      definitions: inspection.counts.definitions,
+      instances: inspection.counts.instances,
+      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+    });
+
+    return {
+      definitions: inspection.counts.definitions,
+      instances: inspection.counts.instances,
+      journal: inspection.counts.journal,
+      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+      archivedInstances: inspection.legacyArchiveCounts.instances,
+      unchangedCount: inspection.unchangedCount,
+      conflicts: inspection.conflicts.length,
+    };
+  }
+
+  /**
+   * Clears all stores. Intended strictly for isolated test/selftest databases.
+   */
+  async clearAll() {
+    const db = await this.open();
+    const tx = db.transaction(ALL_STORES, "readwrite");
+    for (const name of ALL_STORES) tx.objectStore(name).clear();
+    await txDone(tx);
+    this.notify("cleared", {});
+  }
+}

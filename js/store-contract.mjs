@@ -1,0 +1,1011 @@
+/**
+ * Shared atomic storage contract, neutral constants, raw UTF-8 SHA-256 classification,
+ * safe backup@1 validation/merge, and MemoryBpmsStore reference implementation.
+ */
+
+export const PRODUCTION_DB_NAME = "bpms_mbt_v1";
+export const DB_SCHEMA_VERSION = 2;
+export const PRODUCTION_CHANNEL_NAME = "bpms-mbt-sync";
+
+export const SELFTEST_DB_NAME = "bpms_mbt_selftest_v2";
+export const SELFTEST_CHANNEL_NAME = "bpms-selftest-v2";
+
+export const BACKUP_FORMAT = "bpms.mbt/backup@1";
+export const LEGACY_ARCHIVE_FORMAT = "bpms.mbt/legacy-archive@1";
+
+export const MIGRATION_META_KEY = "migration_v2";
+export const QUARANTINE_REASON = "previous-sample-fingerprint-match";
+
+/**
+ * Neutral SHA-256 fingerprint (raw UTF-8 bytes) used to identify and safely
+ * quarantine records created from the previous default sample XML.
+ */
+export const LEGACY_DEMO_XML_SHA256 =
+  "7d040ce51b47da6a70ce6be9ed89fe59d13ab53295ebc12293c14164d2747438";
+
+export const ACTIVE_STORES = Object.freeze([
+  "definitions",
+  "instances",
+  "workItems",
+  "timers",
+  "receipts",
+  "journal",
+]);
+
+export const ALL_STORES = Object.freeze([
+  ...ACTIVE_STORES,
+  "meta",
+  "archivedLegacy",
+]);
+
+export const STORE_KEY_PATHS = Object.freeze({
+  definitions: "definitionVersionId",
+  instances: "instance_id",
+  workItems: "key",
+  timers: "key",
+  receipts: "key",
+  journal: "key",
+  meta: "key",
+  archivedLegacy: "key",
+});
+
+export function createEmptyCounts() {
+  return {
+    definitions: 0,
+    instances: 0,
+    workItems: 0,
+    timers: 0,
+    receipts: 0,
+    journal: 0,
+  };
+}
+
+export function createEmptySnapshot() {
+  return {
+    definitions: [],
+    instances: [],
+    workItems: [],
+    timers: [],
+    receipts: [],
+    journal: [],
+  };
+}
+
+export function createStructuredError(code, message, details = undefined) {
+  const err = new Error(message);
+  err.code = code;
+  if (details !== undefined) err.details = details;
+  return err;
+}
+
+export function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function hashPayload(value) {
+  const json = JSON.stringify(value ?? null);
+  let h = 2166136261;
+  for (let i = 0; i < json.length; i++) {
+    h ^= json.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0") + ":" + json.length;
+}
+
+/**
+ * Computes lowercase hex SHA-256 over the exact raw UTF-8 bytes of `rawText`.
+ * Performs NO trimming, NO newline conversion, and NO re-serialization.
+ */
+export async function sha256HexUtf8(rawText) {
+  if (typeof rawText !== "string") {
+    throw new TypeError("Expected raw XML string for SHA-256 calculation");
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") {
+    throw createStructuredError(
+      "crypto-unavailable",
+      "Web Crypto subtle.digest is required for SHA-256 verification",
+    );
+  }
+  const bytes = new TextEncoder().encode(rawText);
+  const digestBuf = await subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digestBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Resolves the digest set used for quarantine matching.
+ * `testLegacyDigests` is strictly a per-call test option; there is no global override.
+ */
+export function resolveLegacyDigestSet(testLegacyDigests) {
+  if (testLegacyDigests === undefined) {
+    return new Set([LEGACY_DEMO_XML_SHA256]);
+  }
+  const set = new Set();
+  for (const digest of testLegacyDigests) {
+    if (typeof digest === "string" && /^[0-9a-f]{64}$/i.test(digest.trim())) {
+      set.add(digest.trim().toLowerCase());
+    }
+  }
+  return set;
+}
+
+export function getRecordPrimaryKey(storeName, record) {
+  if (!isPlainObject(record)) return undefined;
+  const keyPath = STORE_KEY_PATHS[storeName];
+  if (!keyPath) return undefined;
+  const value = record[keyPath];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function makeArchiveKey(storeName, recordId) {
+  return `${storeName}::${recordId}`;
+}
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  const keys = Object.keys(value).sort();
+  const parts = [];
+  for (const k of keys) {
+    if (value[k] === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${canonicalJson(value[k])}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+export function computeSnapshotFingerprint(snapshot) {
+  const defIds = (snapshot.definitions ?? [])
+    .map((d) => `${d.definitionVersionId}:${typeof d.xml === "string" ? d.xml.length : -1}`)
+    .sort();
+  const insts = (snapshot.instances ?? [])
+    .map((i) => `${i.instance_id}:${i.revision}:${i.definition_version_id}`)
+    .sort();
+  const receiptKeys = (snapshot.receipts ?? [])
+    .map((r) => r.key ?? `${r.instanceId}::${r.commandId}`)
+    .sort();
+  const journalKeys = (snapshot.journal ?? [])
+    .map((j) => j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`)
+    .sort();
+  return hashPayload({ defIds, insts, receiptKeys, journalKeys });
+}
+
+/**
+ * Recomputes raw UTF-8 SHA-256 digests from each definition's `xml` string.
+ * Never trusts stored `def.digest` or short suffixes.
+ */
+export async function computeDefinitionDigests(definitions) {
+  const digestByDefId = new Map();
+  const unverifiableIds = new Set();
+  for (const def of definitions ?? []) {
+    const defId = getRecordPrimaryKey("definitions", def);
+    if (!defId) continue;
+    if (typeof def.xml !== "string") {
+      unverifiableIds.add(defId);
+      continue;
+    }
+    const digest = await sha256HexUtf8(def.xml);
+    digestByDefId.set(defId, digest);
+  }
+  return { digestByDefId, unverifiableIds };
+}
+
+/**
+ * Classifies records into quarantined vs. active partitions.
+ * Matches linked rows strictly by exact instance ID set (never by composite key prefix).
+ */
+export function classifySnapshotForQuarantine(
+  snapshot,
+  digestByDefId,
+  legacyDigestSet,
+  unverifiableIds = new Set(),
+) {
+  const quarantinedDefIds = new Set();
+  const quarantinedInstanceIds = new Set();
+  const archivedRecords = createEmptySnapshot();
+  const activeRecords = createEmptySnapshot();
+  const archivedCounts = createEmptyCounts();
+  const warnings = [];
+
+  for (const def of snapshot.definitions ?? []) {
+    const defId = getRecordPrimaryKey("definitions", def);
+    if (!defId) {
+      warnings.push("Skipping definition without valid definitionVersionId");
+      continue;
+    }
+    if (unverifiableIds.has(defId)) {
+      warnings.push(`Definition ${defId} has non-string xml; preserved in active store`);
+      activeRecords.definitions.push(def);
+      continue;
+    }
+    const digest = digestByDefId.get(defId);
+    if (digest && legacyDigestSet.has(digest)) {
+      quarantinedDefIds.add(defId);
+      archivedRecords.definitions.push(def);
+      archivedCounts.definitions += 1;
+    } else {
+      activeRecords.definitions.push(def);
+    }
+  }
+
+  for (const inst of snapshot.instances ?? []) {
+    const instId = getRecordPrimaryKey("instances", inst);
+    if (!instId) {
+      warnings.push("Instance record missing valid instance_id; preserved");
+      activeRecords.instances.push(inst);
+      continue;
+    }
+    if (
+      typeof inst.definition_version_id === "string" &&
+      quarantinedDefIds.has(inst.definition_version_id)
+    ) {
+      quarantinedInstanceIds.add(instId);
+      archivedRecords.instances.push(inst);
+      archivedCounts.instances += 1;
+    } else {
+      activeRecords.instances.push(inst);
+    }
+  }
+
+  for (const item of snapshot.workItems ?? []) {
+    if (typeof item.instance_id === "string" && quarantinedInstanceIds.has(item.instance_id)) {
+      archivedRecords.workItems.push(item);
+      archivedCounts.workItems += 1;
+    } else {
+      activeRecords.workItems.push(item);
+    }
+  }
+
+  for (const timer of snapshot.timers ?? []) {
+    if (typeof timer.instance_id === "string" && quarantinedInstanceIds.has(timer.instance_id)) {
+      archivedRecords.timers.push(timer);
+      archivedCounts.timers += 1;
+    } else {
+      activeRecords.timers.push(timer);
+    }
+  }
+
+  for (const receipt of snapshot.receipts ?? []) {
+    if (typeof receipt.instanceId === "string" && quarantinedInstanceIds.has(receipt.instanceId)) {
+      archivedRecords.receipts.push(receipt);
+      archivedCounts.receipts += 1;
+    } else {
+      activeRecords.receipts.push(receipt);
+    }
+  }
+
+  for (const entry of snapshot.journal ?? []) {
+    if (typeof entry.instance_id === "string" && quarantinedInstanceIds.has(entry.instance_id)) {
+      archivedRecords.journal.push(entry);
+      archivedCounts.journal += 1;
+    } else {
+      activeRecords.journal.push(entry);
+    }
+  }
+
+  return {
+    quarantinedDefIds,
+    quarantinedInstanceIds,
+    archivedRecords,
+    activeRecords,
+    archivedCounts,
+    warnings,
+  };
+}
+
+/**
+ * Reconstructs `workItems` and `timers` index rows from `instance.work_items` and `instance.timers`.
+ */
+export function deriveIndexRecordsFromInstance(instance) {
+  const workItems = [];
+  const timers = [];
+  const instId = instance?.instance_id;
+  if (typeof instId !== "string" || !instId) return { workItems, timers };
+
+  if (Array.isArray(instance.work_items)) {
+    for (const raw of instance.work_items) {
+      if (!isPlainObject(raw)) continue;
+      const itemId = raw.activation_id ?? raw.work_item_id ?? raw.id ?? raw.key;
+      if (typeof itemId !== "string" || !itemId) continue;
+      const key = typeof raw.key === "string" && raw.key.length > 0 ? raw.key : `${instId}::${itemId}`;
+      workItems.push({
+        ...structuredClone(raw),
+        key,
+        instance_id: typeof raw.instance_id === "string" ? raw.instance_id : instId,
+      });
+    }
+  }
+
+  if (Array.isArray(instance.timers)) {
+    for (const raw of instance.timers) {
+      if (!isPlainObject(raw)) continue;
+      const timerId = raw.timer_id ?? raw.timerId ?? raw.id ?? raw.key;
+      if (typeof timerId !== "string" || !timerId) continue;
+      const key = typeof raw.key === "string" && raw.key.length > 0 ? raw.key : `${instId}::${timerId}`;
+      timers.push({
+        ...structuredClone(raw),
+        key,
+        instance_id: typeof raw.instance_id === "string" ? raw.instance_id : instId,
+      });
+    }
+  }
+
+  return { workItems, timers };
+}
+
+/**
+ * Resolves initial library definition deployment without duplicating identical XML
+ * or overwriting user definitions on ID collision.
+ */
+export function resolveInitialLibraryDeployment({
+  initialDef,
+  initialDigest,
+  existingDefinitions,
+  existingDigestByDefId,
+}) {
+  if (!initialDef) {
+    return { action: "none", definition: null };
+  }
+  const baseId = initialDef.definitionVersionId;
+  if (typeof baseId !== "string" || !baseId) {
+    throw createStructuredError("invalid-initial-definition", "Initial definition is missing definitionVersionId");
+  }
+
+  for (const existing of existingDefinitions) {
+    const existingId = existing.definitionVersionId;
+    if (existingDigestByDefId.get(existingId) === initialDigest) {
+      return { action: "skip-existing-digest", definition: existing };
+    }
+  }
+
+  const takenIds = new Set(existingDefinitions.map((d) => d.definitionVersionId));
+  if (!takenIds.has(baseId)) {
+    return { action: "deploy", definition: structuredClone(initialDef) };
+  }
+
+  const processId = initialDef.processId || "library_batch_reservation";
+  let version = (typeof initialDef.version === "number" ? initialDef.version : 1) + 1;
+  const suffix = initialDigest.slice(0, 8);
+  let candidateId = `${processId}@v${version}-${suffix}`;
+  while (takenIds.has(candidateId)) {
+    version += 1;
+    candidateId = `${processId}@v${version}-${suffix}`;
+  }
+  const renamed = {
+    ...structuredClone(initialDef),
+    definitionVersionId: candidateId,
+    version,
+  };
+  return { action: "deploy-renamed", definition: renamed, collidedWithId: baseId };
+}
+
+export function buildArchiveEntries(archivedRecords, nowMs = Date.now(), reason = QUARANTINE_REASON) {
+  const entries = [];
+  for (const storeName of ACTIVE_STORES) {
+    for (const record of archivedRecords[storeName] ?? []) {
+      const id = getRecordPrimaryKey(storeName, record);
+      if (!id) continue;
+      entries.push({
+        key: makeArchiveKey(storeName, id),
+        store: storeName,
+        record: structuredClone(record),
+        archivedAtMs: nowMs,
+        reason,
+      });
+    }
+  }
+  return entries;
+}
+
+export function summarizeArchivedEntries(entries) {
+  const counts = createEmptyCounts();
+  for (const entry of entries ?? []) {
+    if (entry && typeof entry.store === "string" && entry.store in counts) {
+      counts[entry.store] += 1;
+    }
+  }
+  return counts;
+}
+
+export function buildLegacyArchiveExport(entries, exportedAtMs = Date.now()) {
+  const out = {
+    format: LEGACY_ARCHIVE_FORMAT,
+    exportedAtMs,
+    ...createEmptySnapshot(),
+  };
+  for (const entry of entries ?? []) {
+    if (entry && typeof entry.store === "string" && entry.store in out) {
+      out[entry.store].push(structuredClone(entry.record));
+    }
+  }
+  return out;
+}
+
+/**
+ * Pre-validates and classifies a `bpms.mbt/backup@1` bundle against the current DB state.
+ * Runs async SHA-256 verification strictly outside any IndexedDB transaction.
+ */
+export async function inspectBackupBundle(
+  bundle,
+  currentSnapshot,
+  { currentArchivedKeys = new Set(), testLegacyDigests = undefined } = {},
+) {
+  const errors = [];
+  const warnings = [];
+  const duplicates = [];
+  const conflicts = [];
+  const missingReferences = [];
+
+  if (!isPlainObject(bundle)) {
+    return {
+      ok: false,
+      format: null,
+      errors: ["Backup payload must be a JSON object"],
+      warnings,
+      counts: createEmptyCounts(),
+      legacyArchiveCounts: createEmptyCounts(),
+      unchangedCount: 0,
+      duplicates,
+      conflicts,
+      missingReferences,
+      plan: null,
+    };
+  }
+
+  if (bundle.format !== BACKUP_FORMAT) {
+    errors.push(`Invalid backup format (expected ${BACKUP_FORMAT})`);
+  }
+
+  for (const field of ["definitions", "instances", "receipts", "journal"]) {
+    if (!Array.isArray(bundle[field])) {
+      errors.push(`Missing or invalid required array "${field}"`);
+    }
+  }
+  for (const optionalField of ["workItems", "timers"]) {
+    if (bundle[optionalField] !== undefined && !Array.isArray(bundle[optionalField])) {
+      errors.push(`Invalid optional array "${optionalField}"`);
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      format: bundle.format ?? null,
+      errors,
+      warnings,
+      counts: createEmptyCounts(),
+      legacyArchiveCounts: createEmptyCounts(),
+      unchangedCount: 0,
+      duplicates,
+      conflicts,
+      missingReferences,
+      plan: null,
+    };
+  }
+
+  const deduped = createEmptySnapshot();
+  for (const storeName of ACTIVE_STORES) {
+    const rawList = Array.isArray(bundle[storeName]) ? bundle[storeName] : [];
+    const seen = new Map();
+    for (let i = 0; i < rawList.length; i += 1) {
+      const rec = rawList[i];
+      if (!isPlainObject(rec)) {
+        errors.push(`${storeName}[${i}] must be a plain object`);
+        continue;
+      }
+      const normalized = structuredClone(rec);
+      if (storeName === "receipts" && !normalized.key && normalized.instanceId && normalized.commandId) {
+        normalized.key = `${normalized.instanceId}::${normalized.commandId}`;
+      }
+      if (
+        storeName === "journal" &&
+        !normalized.key &&
+        normalized.instance_id &&
+        typeof normalized.revision === "number"
+      ) {
+        normalized.key = `${normalized.instance_id}::${String(normalized.revision).padStart(8, "0")}`;
+      }
+
+      const id = getRecordPrimaryKey(storeName, normalized);
+      if (!id) {
+        errors.push(`${storeName}[${i}] is missing string primary key "${STORE_KEY_PATHS[storeName]}"`);
+        continue;
+      }
+      if (storeName === "definitions" && typeof normalized.xml !== "string") {
+        errors.push(`definitions[${i}] (${id}) is missing string "xml"`);
+        continue;
+      }
+      if (storeName === "instances" && typeof normalized.definition_version_id !== "string") {
+        errors.push(`instances[${i}] (${id}) is missing string "definition_version_id"`);
+        continue;
+      }
+      if (storeName === "receipts") {
+        if (typeof normalized.instanceId !== "string" || typeof normalized.commandId !== "string") {
+          errors.push(`receipts[${i}] (${id}) must include string "instanceId" and "commandId"`);
+          continue;
+        }
+      }
+      if (storeName === "journal" && typeof normalized.instance_id !== "string") {
+        errors.push(`journal[${i}] (${id}) is missing string "instance_id"`);
+        continue;
+      }
+      if ((storeName === "workItems" || storeName === "timers") && typeof normalized.instance_id !== "string") {
+        errors.push(`${storeName}[${i}] (${id}) is missing string "instance_id"`);
+        continue;
+      }
+
+      const serialized = canonicalJson(normalized);
+      if (seen.has(id)) {
+        if (seen.get(id) === serialized) {
+          duplicates.push({ store: storeName, id, kind: "identical-in-bundle" });
+        } else {
+          errors.push(`Conflicting duplicate records in bundle for ${storeName} key "${id}"`);
+        }
+        continue;
+      }
+      seen.set(id, serialized);
+      deduped[storeName].push(normalized);
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      format: bundle.format,
+      errors,
+      warnings,
+      counts: createEmptyCounts(),
+      legacyArchiveCounts: createEmptyCounts(),
+      unchangedCount: 0,
+      duplicates,
+      conflicts,
+      missingReferences,
+      plan: null,
+    };
+  }
+
+  // Reconstruct workItems and timers from instance arrays
+  const workItemKeys = new Set(deduped.workItems.map((w) => w.key));
+  const timerKeys = new Set(deduped.timers.map((t) => t.key));
+  for (const inst of deduped.instances) {
+    const derived = deriveIndexRecordsFromInstance(inst);
+    for (const w of derived.workItems) {
+      if (!workItemKeys.has(w.key)) {
+        workItemKeys.add(w.key);
+        deduped.workItems.push(w);
+      }
+    }
+    for (const t of derived.timers) {
+      if (!timerKeys.has(t.key)) {
+        timerKeys.add(t.key);
+        deduped.timers.push(t);
+      }
+    }
+  }
+
+  const knownDefIds = new Set([
+    ...deduped.definitions.map((d) => d.definitionVersionId),
+    ...(currentSnapshot?.definitions ?? []).map((d) => d.definitionVersionId),
+  ]);
+  for (const inst of deduped.instances) {
+    if (!knownDefIds.has(inst.definition_version_id)) {
+      missingReferences.push({
+        store: "instances",
+        id: inst.instance_id,
+        missingDefinitionVersionId: inst.definition_version_id,
+      });
+      warnings.push(
+        `Instance "${inst.instance_id}" references missing definition "${inst.definition_version_id}"`,
+      );
+    }
+  }
+
+  const legacyDigestSet = resolveLegacyDigestSet(testLegacyDigests);
+  const { digestByDefId, unverifiableIds } = await computeDefinitionDigests(deduped.definitions);
+  const classification = classifySnapshotForQuarantine(
+    deduped,
+    digestByDefId,
+    legacyDigestSet,
+    unverifiableIds,
+  );
+  warnings.push(...classification.warnings);
+
+  const activeUpserts = createEmptySnapshot();
+  const activeCounts = createEmptyCounts();
+  let unchangedCount = 0;
+
+  for (const storeName of ACTIVE_STORES) {
+    const existingById = new Map();
+    for (const rec of currentSnapshot?.[storeName] ?? []) {
+      const id = getRecordPrimaryKey(storeName, rec);
+      if (id) existingById.set(id, rec);
+    }
+    for (const incoming of classification.activeRecords[storeName]) {
+      const id = getRecordPrimaryKey(storeName, incoming);
+      if (!id) continue;
+      if (existingById.has(id)) {
+        const existing = existingById.get(id);
+        if (canonicalJson(existing) === canonicalJson(incoming)) {
+          unchangedCount += 1;
+          duplicates.push({ store: storeName, id, kind: "already-present" });
+        } else {
+          conflicts.push({ store: storeName, id });
+          activeUpserts[storeName].push(incoming);
+          activeCounts[storeName] += 1;
+        }
+      } else {
+        activeUpserts[storeName].push(incoming);
+        activeCounts[storeName] += 1;
+      }
+    }
+  }
+
+  const archiveCandidates = buildArchiveEntries(
+    classification.archivedRecords,
+    Date.now(),
+    QUARANTINE_REASON,
+  );
+  const archiveEntries = [];
+  const legacyArchiveCounts = createEmptyCounts();
+  for (const entry of archiveCandidates) {
+    if (currentArchivedKeys.has(entry.key)) {
+      duplicates.push({ store: "archivedLegacy", id: entry.key, kind: "already-archived" });
+      continue;
+    }
+    archiveEntries.push(entry);
+    legacyArchiveCounts[entry.store] += 1;
+  }
+
+  return {
+    ok: true,
+    format: bundle.format,
+    errors,
+    warnings,
+    counts: activeCounts,
+    legacyArchiveCounts,
+    unchangedCount,
+    duplicates,
+    conflicts,
+    missingReferences,
+    plan: {
+      activeUpserts,
+      archiveEntries,
+      quarantinedDefIds: [...classification.quarantinedDefIds],
+      quarantinedInstanceIds: [...classification.quarantinedInstanceIds],
+    },
+  };
+}
+
+export class MemoryBpmsStore {
+  constructor() {
+    this.definitions = new Map();
+    this.instances = new Map();
+    this.workItems = new Map();
+    this.timers = new Map();
+    this.receipts = new Map();
+    this.journal = new Map();
+    this.meta = new Map();
+    this.archivedLegacy = new Map();
+  }
+
+  async open() {
+    return this;
+  }
+
+  close() {}
+
+  notify() {}
+
+  onSync() {
+    return () => {};
+  }
+
+  async putDefinition(defRecord) {
+    this.definitions.set(defRecord.definitionVersionId, structuredClone(defRecord));
+    return defRecord;
+  }
+
+  async getDefinition(definitionVersionId) {
+    const rec = this.definitions.get(definitionVersionId);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async deleteDefinition(definitionVersionId) {
+    this.definitions.delete(definitionVersionId);
+  }
+
+  async listDefinitions() {
+    return Array.from(this.definitions.values())
+      .map((d) => structuredClone(d))
+      .sort((a, b) => (b.deployedAtMs ?? 0) - (a.deployedAtMs ?? 0));
+  }
+
+  async getInstance(instanceId) {
+    const rec = this.instances.get(instanceId);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async listInstances() {
+    return Array.from(this.instances.values())
+      .map((i) => structuredClone(i))
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  }
+
+  async listWorkItems({ role = null, status = null } = {}) {
+    return Array.from(this.workItems.values())
+      .filter((w) => (!role || role === "admin" || w.candidate_role === role) && (!status || w.status === status))
+      .map((w) => structuredClone(w))
+      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
+  }
+
+  async listPendingTimers(nowMs = Infinity) {
+    return Array.from(this.timers.values())
+      .filter((t) => t.status === "pending" && t.due_at_ms <= nowMs)
+      .map((t) => structuredClone(t))
+      .sort((a, b) => a.due_at_ms - b.due_at_ms || a.timer_id.localeCompare(b.timer_id));
+  }
+
+  async getReceipt(instanceId, commandId) {
+    const key = `${instanceId}::${commandId}`;
+    const rec = this.receipts.get(key);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async getJournal(instanceId) {
+    return Array.from(this.journal.values())
+      .filter((j) => j.instance_id === instanceId)
+      .map((j) => structuredClone(j))
+      .sort((a, b) => a.revision - b.revision);
+  }
+
+  async getMeta(key) {
+    const rec = this.meta.get(key);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async putMeta(record) {
+    this.meta.set(record.key, structuredClone(record));
+    return record;
+  }
+
+  async _readActiveSnapshot() {
+    return {
+      definitions: Array.from(this.definitions.values()).map((x) => structuredClone(x)),
+      instances: Array.from(this.instances.values()).map((x) => structuredClone(x)),
+      workItems: Array.from(this.workItems.values()).map((x) => structuredClone(x)),
+      timers: Array.from(this.timers.values()).map((x) => structuredClone(x)),
+      receipts: Array.from(this.receipts.values()).map((x) => structuredClone(x)),
+      journal: Array.from(this.journal.values()).map((x) => structuredClone(x)),
+    };
+  }
+
+  async runMigration({ initialDefinition = null, testLegacyDigests = undefined } = {}) {
+    const existingMeta = await this.getMeta(MIGRATION_META_KEY);
+    if (existingMeta?.status === "completed") {
+      return {
+        migrated: false,
+        alreadyCompleted: true,
+        archivedCounts: existingMeta.archivedCounts ?? createEmptyCounts(),
+        initialDeployAction: "already-completed",
+      };
+    }
+
+    const snapshot = await this._readActiveSnapshot();
+    const legacyDigestSet = resolveLegacyDigestSet(testLegacyDigests);
+    const { digestByDefId, unverifiableIds } = await computeDefinitionDigests(snapshot.definitions);
+    const classification = classifySnapshotForQuarantine(
+      snapshot,
+      digestByDefId,
+      legacyDigestSet,
+      unverifiableIds,
+    );
+
+    let deployPlan = { action: "none", definition: null };
+    if (initialDefinition && !existingMeta?.initialDeployDone) {
+      const initialDigest = await sha256HexUtf8(initialDefinition.xml);
+      deployPlan = resolveInitialLibraryDeployment({
+        initialDef: initialDefinition,
+        initialDigest,
+        existingDefinitions: classification.activeRecords.definitions,
+        existingDigestByDefId: digestByDefId,
+      });
+    }
+
+    const nowMs = Date.now();
+    const archiveEntries = buildArchiveEntries(classification.archivedRecords, nowMs, QUARANTINE_REASON);
+    for (const entry of archiveEntries) {
+      this.archivedLegacy.set(entry.key, entry);
+    }
+
+    for (const def of classification.archivedRecords.definitions) {
+      this.definitions.delete(def.definitionVersionId);
+    }
+    for (const inst of classification.archivedRecords.instances) {
+      this.instances.delete(inst.instance_id);
+    }
+    for (const w of classification.archivedRecords.workItems) {
+      this.workItems.delete(w.key);
+    }
+    for (const t of classification.archivedRecords.timers) {
+      this.timers.delete(t.key);
+    }
+    for (const r of classification.archivedRecords.receipts) {
+      this.receipts.delete(r.key ?? `${r.instanceId}::${r.commandId}`);
+    }
+    for (const j of classification.archivedRecords.journal) {
+      this.journal.delete(j.key ?? `${j.instance_id}::${String(j.revision).padStart(8, "0")}`);
+    }
+
+    if (deployPlan.action === "deploy" || deployPlan.action === "deploy-renamed") {
+      this.definitions.set(deployPlan.definition.definitionVersionId, structuredClone(deployPlan.definition));
+    }
+
+    const metaRecord = {
+      key: MIGRATION_META_KEY,
+      status: "completed",
+      schemaVersion: DB_SCHEMA_VERSION,
+      initialDeployDone: true,
+      migratedAtMs: nowMs,
+      archivedCounts: classification.archivedCounts,
+      initialDefinitionVersionId: deployPlan.definition?.definitionVersionId ?? null,
+    };
+    this.meta.set(MIGRATION_META_KEY, metaRecord);
+
+    return {
+      migrated: true,
+      alreadyCompleted: false,
+      archivedCounts: classification.archivedCounts,
+      initialDeployAction: deployPlan.action,
+      initialDefinitionVersionId: deployPlan.definition?.definitionVersionId ?? null,
+    };
+  }
+
+  async getArchivedSummary() {
+    return summarizeArchivedEntries(Array.from(this.archivedLegacy.values()));
+  }
+
+  async exportArchivedLegacy() {
+    return buildLegacyArchiveExport(Array.from(this.archivedLegacy.values()));
+  }
+
+  async purgeArchivedLegacy() {
+    const count = this.archivedLegacy.size;
+    this.archivedLegacy.clear();
+    return { purged: count };
+  }
+
+  async commitPlan({ instanceId, commandId, payloadHash, expectedRevision, nextInstance, journalEntry, response }) {
+    const receiptKey = `${instanceId}::${commandId}`;
+    const existingReceipt = this.receipts.get(receiptKey);
+    if (existingReceipt) {
+      if (existingReceipt.payloadHash !== payloadHash) {
+        return {
+          ok: false,
+          error_code: "command-id-conflict",
+          error_message: `Command ID ${commandId} reused with different payload`,
+        };
+      }
+      return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };
+    }
+
+    const current = this.instances.get(instanceId);
+    const actualRev = current ? current.revision : 0;
+    if (actualRev !== expectedRevision) {
+      return {
+        ok: false,
+        error_code: "revision-conflict",
+        error_message: `Revision mismatch: expected ${expectedRevision}, actual ${actualRev}`,
+      };
+    }
+
+    this.instances.set(instanceId, structuredClone(nextInstance));
+
+    for (const [key, item] of this.workItems.entries()) {
+      if (item.instance_id === instanceId) this.workItems.delete(key);
+    }
+    for (const item of nextInstance.work_items) {
+      const key = `${instanceId}::${item.activation_id}`;
+      this.workItems.set(key, { ...structuredClone(item), key });
+    }
+
+    for (const [key, tmr] of this.timers.entries()) {
+      if (tmr.instance_id === instanceId) this.timers.delete(key);
+    }
+    for (const tmr of nextInstance.timers) {
+      const key = `${instanceId}::${tmr.timer_id}`;
+      this.timers.set(key, { ...structuredClone(tmr), key });
+    }
+
+    if (journalEntry) {
+      const jKey = `${instanceId}::${String(journalEntry.revision).padStart(8, "0")}`;
+      this.journal.set(jKey, { ...structuredClone(journalEntry), key: jKey });
+    }
+
+    this.receipts.set(receiptKey, {
+      key: receiptKey,
+      instanceId,
+      commandId,
+      payloadHash,
+      state: "completed",
+      response: structuredClone(response),
+    });
+
+    return { ok: true, replayed: false, response: structuredClone(response) };
+  }
+
+  async exportBackup() {
+    return {
+      format: BACKUP_FORMAT,
+      exportedAtMs: Date.now(),
+      definitions: await this.listDefinitions(),
+      instances: await this.listInstances(),
+      journal: Array.from(this.journal.values()).map((j) => structuredClone(j)),
+      receipts: Array.from(this.receipts.values()).map((r) => structuredClone(r)),
+    };
+  }
+
+  async inspectBackup(bundle, options = {}) {
+    const currentSnapshot = await this._readActiveSnapshot();
+    const currentArchivedKeys = new Set(this.archivedLegacy.keys());
+    return inspectBackupBundle(bundle, currentSnapshot, {
+      currentArchivedKeys,
+      testLegacyDigests: options.testLegacyDigests,
+    });
+  }
+
+  async importBackup(bundle, options = {}) {
+    const inspection = await this.inspectBackup(bundle, options);
+    if (!inspection.ok) {
+      throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
+    }
+    const { activeUpserts, archiveEntries } = inspection.plan;
+
+    for (const def of activeUpserts.definitions) {
+      this.definitions.set(def.definitionVersionId, structuredClone(def));
+    }
+    for (const inst of activeUpserts.instances) {
+      this.instances.set(inst.instance_id, structuredClone(inst));
+    }
+    for (const w of activeUpserts.workItems) {
+      this.workItems.set(w.key, structuredClone(w));
+    }
+    for (const t of activeUpserts.timers) {
+      this.timers.set(t.key, structuredClone(t));
+    }
+    for (const r of activeUpserts.receipts) {
+      this.receipts.set(r.key, structuredClone(r));
+    }
+    for (const j of activeUpserts.journal) {
+      this.journal.set(j.key, structuredClone(j));
+    }
+    for (const entry of archiveEntries) {
+      this.archivedLegacy.set(entry.key, structuredClone(entry));
+    }
+
+    return {
+      definitions: inspection.counts.definitions,
+      instances: inspection.counts.instances,
+      journal: inspection.counts.journal,
+      archivedDefinitions: inspection.legacyArchiveCounts.definitions,
+      archivedInstances: inspection.legacyArchiveCounts.instances,
+      unchangedCount: inspection.unchangedCount,
+      conflicts: inspection.conflicts.length,
+    };
+  }
+
+  async clearAll() {
+    this.definitions.clear();
+    this.instances.clear();
+    this.workItems.clear();
+    this.timers.clear();
+    this.receipts.clear();
+    this.journal.clear();
+    this.meta.clear();
+    this.archivedLegacy.clear();
+  }
+}

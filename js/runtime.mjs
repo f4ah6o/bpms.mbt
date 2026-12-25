@@ -1,0 +1,403 @@
+/**
+ * High-level BPMS runtime combining:
+ *   - @f12o/bpmn for BPMN 2.0 parse, semantics/lint validation, SVG/Business Flow rendering, and FEEL evaluation
+ *   - f4ah6o/bpms + f4ah6o/workflows MoonBit kernel (bpms_invoke) for deterministic transitions & durable commit plans
+ *   - IndexedDB or Memory store for atomic persistence, migration, and safe backup restore
+ */
+import * as bpmn from "@f12o/bpmn";
+import { bpms_invoke } from "../dist/bpms_core.mjs";
+import { inspectBpmnXml } from "./bpmn-parser.mjs";
+import { evaluateXorConditions } from "./feel-adapter.mjs";
+import { FORM_REGISTRY } from "./examples.mjs";
+import { hashPayload, MemoryBpmsStore, sha256HexUtf8 } from "./store-contract.mjs";
+
+function invokeKernel(payload) {
+  return JSON.parse(bpms_invoke(JSON.stringify(payload)));
+}
+
+function makeId(prefix) {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Strips potentially active script/event-handler constructs from rendered SVG markup
+ * so arbitrary user-provided BPMN XML can be previewed safely in the browser.
+ */
+export function sanitizeSvgMarkup(markup) {
+  return String(markup ?? "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/(href|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, "");
+}
+
+export class BpmsRuntime {
+  constructor({ store = new MemoryBpmsStore(), clock = () => Date.now(), forms = FORM_REGISTRY } = {}) {
+    this.store = store;
+    this.clock = clock;
+    this.forms = forms;
+  }
+
+  validateDefinition(xml) {
+    const inspected = inspectBpmnXml(xml);
+    const kernel = invokeKernel({ op: "validate_definition", ir: inspected.ir });
+    const diagnostics = [...inspected.bpmnDiagnostics, ...(kernel.diagnostics ?? [])];
+    for (const node of inspected.ir.nodes) {
+      if (node.kind === "UserTask" && node.form_ref && !this.forms[node.form_ref]) {
+        diagnostics.push({
+          element_id: node.id,
+          code: "unknown-form-ref",
+          reason: `Form reference '${node.form_ref}' is not registered`,
+          fix: `Use a registered formRef (${Object.keys(this.forms).join(", ")})`,
+        });
+      }
+    }
+    return {
+      ok: diagnostics.length === 0,
+      ir: inspected.ir,
+      diagnostics,
+      warnings: inspected.warnings ?? [],
+    };
+  }
+
+  /**
+   * Validates and prepares a definition record without writing to storage.
+   * Used during two-phase migration so async SHA-256 work runs outside IDB transactions.
+   */
+  async prepareDefinitionRecord({ xml, label = "", versionNumber = 1 }) {
+    const validation = this.validateDefinition(xml);
+    if (!validation.ok) {
+      return { ok: false, diagnostics: validation.diagnostics, warnings: validation.warnings };
+    }
+    const digest = await sha256HexUtf8(xml);
+    const definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+    const definition = {
+      definitionVersionId,
+      processId: validation.ir.process_id,
+      name: label || validation.ir.name || validation.ir.process_id,
+      version: versionNumber,
+      digest,
+      xml,
+      ir: validation.ir,
+      runtimeVersion: "bpms.mbt@0.1.0",
+      deployedAtMs: this.clock(),
+    };
+    return { ok: true, definition, warnings: validation.warnings };
+  }
+
+  async deployDefinition({ xml, label = "" }) {
+    const validation = this.validateDefinition(xml);
+    if (!validation.ok) {
+      return { ok: false, diagnostics: validation.diagnostics, warnings: validation.warnings };
+    }
+    const digest = await sha256HexUtf8(xml);
+    const existing = await this.store.listDefinitions();
+    const sameProcess = existing.filter((d) => d.processId === validation.ir.process_id);
+    let versionNumber = sameProcess.length + 1;
+    let definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+    const taken = new Set(existing.map((d) => d.definitionVersionId));
+    while (taken.has(definitionVersionId)) {
+      versionNumber += 1;
+      definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+    }
+    const record = {
+      definitionVersionId,
+      processId: validation.ir.process_id,
+      name: label || validation.ir.name || validation.ir.process_id,
+      version: versionNumber,
+      digest,
+      xml,
+      ir: validation.ir,
+      runtimeVersion: "bpms.mbt@0.1.0",
+      deployedAtMs: this.clock(),
+    };
+    await this.store.putDefinition(record);
+    return { ok: true, definition: record, warnings: validation.warnings };
+  }
+
+  inspectInstanceCompatibility(instance, definition) {
+    const missingForms = [];
+    if (!definition) {
+      return { compatible: false, missingDefinition: true, missingForms };
+    }
+    for (const item of instance.work_items ?? []) {
+      if (item.status === "open" && item.form_ref && !this.forms[item.form_ref]) {
+        missingForms.push(item.form_ref);
+      }
+    }
+    return {
+      compatible: missingForms.length === 0,
+      missingDefinition: false,
+      missingForms: [...new Set(missingForms)],
+    };
+  }
+
+  async startInstance({
+    definitionVersionId,
+    instanceId = makeId("case"),
+    commandId = makeId("cmd"),
+    actor = "local-user",
+    variables = {},
+  }) {
+    const def = await this.store.getDefinition(definitionVersionId);
+    if (!def) {
+      return {
+        ok: false,
+        error_code: "definition-not-found",
+        error_message: `Definition not found: ${definitionVersionId}`,
+      };
+    }
+    const observedTimeMs = this.clock();
+    const payloadHash = hashPayload({ op: "start", definitionVersionId, instanceId, actor, variables });
+    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    if (existingReceipt) {
+      const check = invokeKernel({
+        op: "check_receipt",
+        existing_state: existingReceipt.state,
+        existing_hash: existingReceipt.payloadHash,
+        incoming_hash: payloadHash,
+      });
+      if (check.status === "replay") {
+        return { ok: true, replayed: true, ...existingReceipt.response };
+      }
+      return {
+        ok: false,
+        error_code: "command-id-conflict",
+        error_message: `Command ${commandId} reused with different payload`,
+      };
+    }
+
+    const conditions = evaluateXorConditions(def.xml, variables);
+    const plan = invokeKernel({
+      op: "start_instance",
+      ir: def.ir,
+      instance_id: instanceId,
+      definition_version_id: definitionVersionId,
+      command_id: commandId,
+      actor,
+      conditions,
+      observed_time_ms: observedTimeMs,
+    });
+    if (!plan.ok) {
+      return {
+        ok: false,
+        error_code: plan.error_code,
+        error_message: plan.error_message,
+        diagnostics: plan.snapshot?.diagnostics ?? [],
+      };
+    }
+
+    const nextInstance = { ...plan.snapshot, variables: structuredClone(variables) };
+    const response = { instance: nextInstance, transitions: plan.transitions };
+    const commit = await this.store.commitPlan({
+      instanceId,
+      commandId,
+      payloadHash,
+      expectedRevision: 0,
+      nextInstance,
+      journalEntry: plan.journal_entry,
+      response,
+    });
+    if (!commit.ok) return commit;
+    return { ok: true, replayed: commit.replayed, ...commit.response };
+  }
+
+  async claimWorkItem({ instanceId, activationId, actor, actorRole, commandId = makeId("cmd") }) {
+    const inst = await this.store.getInstance(instanceId);
+    if (!inst) {
+      return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
+    }
+    const observedTimeMs = this.clock();
+    const payloadHash = hashPayload({ op: "claim", instanceId, activationId, actor, actorRole });
+    const plan = invokeKernel({
+      op: "claim_work_item",
+      snapshot: inst,
+      expected_revision: inst.revision,
+      activation_id: activationId,
+      command_id: commandId,
+      actor,
+      actor_role: actorRole,
+      observed_time_ms: observedTimeMs,
+    });
+    if (!plan.ok) return plan;
+
+    const nextInstance = { ...plan.snapshot, variables: structuredClone(inst.variables ?? {}) };
+    const response = { instance: nextInstance };
+    const commit = await this.store.commitPlan({
+      instanceId,
+      commandId,
+      payloadHash,
+      expectedRevision: inst.revision,
+      nextInstance,
+      journalEntry: plan.journal_entry,
+      response,
+    });
+    if (!commit.ok) return commit;
+    return { ok: true, replayed: commit.replayed, ...commit.response };
+  }
+
+  async completeWorkItem({
+    instanceId,
+    activationId,
+    actor,
+    actorRole,
+    input = {},
+    commandId = makeId("cmd"),
+    expectedRevision = null,
+  }) {
+    const payloadHash = hashPayload({ op: "complete", instanceId, activationId, actor, actorRole, input });
+    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    if (existingReceipt) {
+      const check = invokeKernel({
+        op: "check_receipt",
+        existing_state: existingReceipt.state,
+        existing_hash: existingReceipt.payloadHash,
+        incoming_hash: payloadHash,
+      });
+      if (check.status === "replay") {
+        return { ok: true, replayed: true, ...existingReceipt.response };
+      }
+      return {
+        ok: false,
+        error_code: "command-id-conflict",
+        error_message: `Command ${commandId} reused with different payload`,
+      };
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const inst = await this.store.getInstance(instanceId);
+      if (!inst) {
+        return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
+      }
+      const def = await this.store.getDefinition(inst.definition_version_id);
+      if (!def) {
+        return {
+          ok: false,
+          error_code: "definition-missing",
+          error_message: `Pinned definition missing: ${inst.definition_version_id}`,
+        };
+      }
+
+      const targetRev = expectedRevision ?? inst.revision;
+      const observedTimeMs = this.clock();
+
+      const item = inst.work_items.find((w) => w.activation_id === activationId);
+      const nextVariables = {
+        ...(inst.variables ?? {}),
+        ...input,
+        ...(item ? { [`branch_${item.node_id}`]: structuredClone(input) } : {}),
+      };
+
+      const conditions = evaluateXorConditions(def.xml, nextVariables);
+      const plan = invokeKernel({
+        op: "complete_work_item",
+        ir: def.ir,
+        snapshot: inst,
+        expected_revision: targetRev,
+        activation_id: activationId,
+        command_id: commandId,
+        actor,
+        actor_role: actorRole,
+        conditions,
+        observed_time_ms: observedTimeMs,
+      });
+
+      if (!plan.ok) {
+        if (plan.error_code === "deadline-preempted") {
+          await this.tickDueTimers();
+          if (expectedRevision === null) continue;
+        }
+        return {
+          ok: false,
+          error_code: plan.error_code,
+          error_message: plan.error_message,
+          diagnostics: plan.snapshot?.diagnostics ?? [],
+        };
+      }
+
+      const nextInstance = { ...plan.snapshot, variables: nextVariables };
+      const response = { instance: nextInstance, transitions: plan.transitions };
+      const commit = await this.store.commitPlan({
+        instanceId,
+        commandId,
+        payloadHash,
+        expectedRevision: targetRev,
+        nextInstance,
+        journalEntry: plan.journal_entry,
+        response,
+      });
+
+      if (commit.ok) {
+        return { ok: true, replayed: commit.replayed, ...commit.response };
+      }
+      if (commit.error_code === "revision-conflict" && expectedRevision === null) {
+        continue;
+      }
+      return commit;
+    }
+
+    return { ok: false, error_code: "revision-conflict", error_message: "Concurrent update conflict after retries" };
+  }
+
+  async tickDueTimers() {
+    const observedTimeMs = this.clock();
+    const dueTimers = await this.store.listPendingTimers(observedTimeMs);
+    const fired = [];
+    for (const timer of dueTimers) {
+      const inst = await this.store.getInstance(timer.instance_id);
+      if (!inst) continue;
+      const def = await this.store.getDefinition(inst.definition_version_id);
+      if (!def) continue;
+
+      const commandId = `timer:${timer.step_key}`;
+      const payloadHash = hashPayload({ op: "fire_timer", timerId: timer.timer_id, stepKey: timer.step_key });
+      const conditions = evaluateXorConditions(def.xml, inst.variables ?? {});
+      const plan = invokeKernel({
+        op: "fire_timer",
+        ir: def.ir,
+        snapshot: inst,
+        expected_revision: inst.revision,
+        timer_id: timer.timer_id,
+        command_id: commandId,
+        conditions,
+        observed_time_ms: observedTimeMs,
+      });
+      if (!plan.ok) continue;
+
+      const nextInstance = { ...plan.snapshot, variables: structuredClone(inst.variables ?? {}) };
+      const response = { instance: nextInstance, transitions: plan.transitions };
+      const commit = await this.store.commitPlan({
+        instanceId: timer.instance_id,
+        commandId,
+        payloadHash,
+        expectedRevision: inst.revision,
+        nextInstance,
+        journalEntry: plan.journal_entry,
+        response,
+      });
+      if (commit.ok && !commit.replayed) {
+        fired.push({ instanceId: timer.instance_id, timerId: timer.timer_id, stepKey: timer.step_key });
+      }
+    }
+    return { observedTimeMs, fired };
+  }
+
+  renderDiagramSvg(xml) {
+    const doc = bpmn.parse(xml);
+    return sanitizeSvgMarkup(bpmn.renderSvg(doc));
+  }
+
+  renderBusinessFlowView(xml) {
+    const doc = bpmn.parse(xml);
+    return sanitizeSvgMarkup(bpmn.renderView(doc));
+  }
+
+  diffDefinitions(beforeXml, afterXml) {
+    const a = bpmn.parse(beforeXml);
+    const b = bpmn.parse(afterXml);
+    return bpmn.diff(a, b);
+  }
+}
