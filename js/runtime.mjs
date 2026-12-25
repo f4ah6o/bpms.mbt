@@ -21,7 +21,12 @@ function deepFreeze(value) {
   if (Array.isArray(value)) {
     for (const item of value) deepFreeze(item);
   } else {
-    for (const key of Object.keys(value)) deepFreeze(value[key]);
+    for (const key of Object.keys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc && Object.hasOwn(desc, "value")) {
+        deepFreeze(desc.value);
+      }
+    }
   }
   return value;
 }
@@ -30,6 +35,10 @@ function deepFreeze(value) {
  * Synchronously validates and deep-clones a mutable caller JSON object before any `await`,
  * returning an immutable frozen snapshot so receipt hashing, FEEL evaluation, retries,
  * persistence, and response construction all observe the exact same data.
+ *
+ * Uses `Object.defineProperty` so own data keys such as `"__proto__"` from `JSON.parse`
+ * are preserved as own enumerable data properties instead of triggering prototype mutation
+ * or silent key loss, and rejects accessor properties before any side effects.
  */
 function snapshotJsonObject(raw, fieldName) {
   if (raw === undefined) {
@@ -66,10 +75,11 @@ function snapshotJsonObject(raw, fieldName) {
       seen.add(val);
       const out = [];
       for (let i = 0; i < val.length; i += 1) {
-        if (!(i in val) || val[i] === undefined) {
-          throw new Error(`${path}[${i}] must not be undefined or sparse`);
+        const desc = Object.getOwnPropertyDescriptor(val, i);
+        if (!desc || !Object.hasOwn(desc, "value") || desc.value === undefined) {
+          throw new Error(`${path}[${i}] must be a defined JSON data element`);
         }
-        out.push(cloneValue(val[i], `${path}[${i}]`));
+        out.push(cloneValue(desc.value, `${path}[${i}]`));
       }
       seen.delete(val);
       return out;
@@ -82,9 +92,18 @@ function snapshotJsonObject(raw, fieldName) {
     seen.add(val);
     const out = {};
     for (const key of Object.keys(val)) {
-      const propVal = val[key];
+      const desc = Object.getOwnPropertyDescriptor(val, key);
+      if (!desc || !Object.hasOwn(desc, "value")) {
+        throw new Error(`${path}.${key} must be a plain data property (accessors are not supported)`);
+      }
+      const propVal = desc.value;
       if (propVal === undefined) continue;
-      out[key] = cloneValue(propVal, `${path}.${key}`);
+      Object.defineProperty(out, key, {
+        value: cloneValue(propVal, `${path}.${key}`),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     seen.delete(val);
     return out;
