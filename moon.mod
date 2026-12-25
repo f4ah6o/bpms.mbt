@@ -8,7 +8,7 @@ import {
 
 preferred_target = "js"
 
-supported_targets = "native+js+wasm-gc"
+supported_targets = "js"
 
 readme = "README.md"
 repository = "https://github.com/f4ah6o/bpms.mbt"

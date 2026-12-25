@@ -41,7 +41,7 @@ jobs:
           moon version
           npm run bootstrap -- --clean-cache
           npm run check:moon
-          npm run test:moon:all
+          npm run test:moon
 
       - name: Verify bootstrap re-run determinism
         run: |
