@@ -13,7 +13,9 @@ import {
   BACKUP_FORMAT,
   DB_SCHEMA_VERSION,
   MIGRATION_META_KEY,
+  PAYLOAD_HASH_VERSION,
   PRODUCTION_CHANNEL_NAME,
+  matchesReceiptPayloadHash,
   PRODUCTION_DB_NAME,
   QUARANTINE_REASON,
   buildArchiveEntries,
@@ -507,7 +509,16 @@ export class IndexedDbBpmsStore {
     return all.sort((a, b) => a.revision - b.revision);
   }
 
-  async commitPlan({ instanceId, commandId, payloadHash, expectedRevision, nextInstance, journalEntry, response }) {
+  async commitPlan({
+    instanceId,
+    commandId,
+    payloadHash,
+    legacyPayloadHash = null,
+    expectedRevision,
+    nextInstance,
+    journalEntry,
+    response,
+  }) {
     const db = await this.open();
     const receiptKey = `${instanceId}::${commandId}`;
     const tx = db.transaction(["instances", "workItems", "timers", "receipts", "journal"], "readwrite");
@@ -521,7 +532,7 @@ export class IndexedDbBpmsStore {
     const existingReceipt = await reqPromise(receiptStore.get(receiptKey));
     if (existingReceipt) {
       await done;
-      if (existingReceipt.payloadHash !== payloadHash) {
+      if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
         return {
           ok: false,
           error_code: "command-id-conflict",
@@ -573,6 +584,7 @@ export class IndexedDbBpmsStore {
       instanceId,
       commandId,
       payloadHash,
+      hashVersion: PAYLOAD_HASH_VERSION,
       state: "completed",
       response,
     });

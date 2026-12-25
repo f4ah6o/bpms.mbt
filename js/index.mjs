@@ -12,8 +12,12 @@ export {
   PRODUCTION_DB_NAME,
   SELFTEST_CHANNEL_NAME,
   SELFTEST_DB_NAME,
+  PAYLOAD_HASH_VERSION,
+  hashCommandPayload,
   hashPayload,
   inspectBackupBundle,
+  isLegacyPayloadHash,
+  matchesReceiptPayloadHash,
   sha256HexUtf8,
 } from "./store-contract.mjs";
 export { IndexedDbBpmsStore } from "./indexeddb-store.mjs";
