@@ -17,6 +17,7 @@ BPMN 2.0 の解析・描画・FEEL 評価を行う [`@f12o/bpmn`](https://www.np
    - `js/indexeddb-store.mjs` / `js/store-contract.mjs`: IndexedDB（DB 名 `bpms_mbt_v1`・物理バージョン `2`）による単一 `readwrite` トランザクション永続化、`BroadcastChannel` タブ間同期、安全なマイグレーションおよび非破壊バックアップ復元。
 3. **ブラウザ UI (`site/`)**
    - Vite でビルドされる静的サイト。サーバ・外部 API・実メール送信を一切使わずブラウザ単体で完結します。
+   - ワークフロー状態（予約申込・差戻し・上下巻並列確保・`PT10S` 模擬通知待機・貸出完了）とリアルタイム連動する 2.5D ピクセルアート図書館シミュレーション（HTML5 Canvas・外部アセット不要）を搭載しています。
 
 ## 対応する BPMN 2.0 サブセット
 

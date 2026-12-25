@@ -67,6 +67,39 @@
     <div id="statusBanner" class="status-banner" role="status" aria-live="polite" hidden></div>
     <section id="selfTestReport" class="selftest-panel" hidden></section>
 
+    <section id="librarySimSection" class="sim-panel" aria-label="2.5D 図書館ライブシミュレーション">
+      <div class="sim-header">
+        <div class="sim-title-group">
+          <span class="sim-live-dot" aria-hidden="true"></span>
+          <h2>みどり市立図書館 2.5D ピクセルシミュレーション</h2>
+          <span id="simStatusSummary" class="muted">待機中 — 案件を開始すると館内の司書と利用者が連動します</span>
+        </div>
+        <div class="sim-controls">
+          <button id="btnSimTogglePlay" class="btn btn-secondary btn-sm" type="button" aria-pressed="false">一時停止</button>
+          <button id="btnSimCollapse" class="btn btn-secondary btn-sm" type="button" aria-expanded="true">折りたたむ</button>
+        </div>
+      </div>
+      <div id="librarySimBody" class="sim-body">
+        <div class="sim-stage-wrap">
+          <canvas
+            id="librarySimCanvas"
+            width="480"
+            height="268"
+            role="img"
+            aria-label="ワークフローと連動する 2.5D ピクセルアート図書館シミュレーション"
+          ></canvas>
+        </div>
+        <div class="sim-legend" aria-label="シミュレーション凡例">
+          <span class="sim-chip"><i class="sim-swatch" style="background:#3b82f6"></i>利用者 (patron)</span>
+          <span class="sim-chip"><i class="sim-swatch" style="background:#1f6f54"></i>窓口 (library.counter)</span>
+          <span class="sim-chip"><i class="sim-swatch" style="background:#0f766e"></i>上巻担当 (library.upper)</span>
+          <span class="sim-chip"><i class="sim-swatch" style="background:#c2410c"></i>下巻担当 (library.lower)</span>
+          <span class="sim-chip"><i class="sim-swatch" style="background:#d97706"></i>通知待機タイマー (PT10S)</span>
+          <span class="sim-hint">※ 館内のキャラクターをクリックすると対象案件と対応ロールへ移動します</span>
+        </div>
+      </div>
+    </section>
+
     <nav class="tab-bar" role="tablist" aria-label="メインナビゲーション">
       <button class="tab-btn active" role="tab" aria-selected="true" data-tab="definitions" type="button">
         定義・配備 <span id="defCount" class="pill">0</span>

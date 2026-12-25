@@ -11,6 +11,7 @@ import {
   SELFTEST_CHANNEL_NAME,
   SELFTEST_DB_NAME,
 } from "../../js/index.mjs";
+import { LibraryPixelSim, buildLibrarySimScene } from "./library-sim.mjs";
 
 const state = {
   activeTab: "definitions",
@@ -31,6 +32,7 @@ let runtime = null;
 let tickTimerId = null;
 let unsubscribeSync = null;
 let detailRenderSeq = 0;
+let librarySim = null;
 
 const el = (id) => document.getElementById(id);
 
@@ -473,6 +475,60 @@ function renderInstances() {
   renderInstanceDetail();
 }
 
+function updateLibrarySim() {
+  const scene = buildLibrarySimScene({
+    instances: state.instances,
+    definitions: state.definitions,
+    selectedInstanceId: state.selectedInstanceId,
+    nowMs: Date.now(),
+  });
+  if (librarySim) {
+    librarySim.setScene(scene);
+  }
+  const summaryEl = el("simStatusSummary");
+  if (!summaryEl) return;
+  const s = scene.summary;
+  if (s.total === 0) {
+    summaryEl.textContent = "待機中 — 案件を開始すると館内の司書と利用者が連動します";
+    return;
+  }
+  const stageLabels = {
+    idle: "待機中",
+    running: "業務進行中",
+    rework: "差戻し対応中",
+    parallel: "上下巻 並列確保中",
+    timer: "模擬通知待機（タイマー稼働中）",
+    completed: "全案件完了（閲覧ラウンジ）",
+  };
+  summaryEl.textContent = `${stageLabels[s.stage] ?? "稼働中"} — 進行中 ${s.running}件 / 完了 ${s.completed}件 / 稼働トークン ${s.activeTokens}`;
+}
+
+function initLibrarySim() {
+  const canvas = el("librarySimCanvas");
+  if (!canvas) return;
+  librarySim = new LibraryPixelSim(canvas, {
+    onSelectActor: async (actor) => {
+      if (!actor?.instanceId) return;
+      state.selectedInstanceId = actor.instanceId;
+      if (actor.completed || actor.role === "timer") {
+        setActiveTab("instances");
+        renderInstances();
+        updateLibrarySim();
+        showStatus(`案件 ${actor.instanceId}（${actor.actionLabel}）を選択しました。`);
+        return;
+      }
+      if (ROLE_CATALOG.some((r) => r.id === actor.role)) {
+        state.currentRole = actor.role;
+        el("roleSelect").value = actor.role;
+      }
+      await refreshAll();
+      setActiveTab("inbox");
+      showStatus(`案件 ${actor.instanceId} の「${actor.actionLabel}」（${actor.role}）を表示しました。`);
+    },
+  });
+  updateLibrarySim();
+}
+
 async function refreshAll() {
   if (!store) return;
   const [definitions, instances, workItems, archivedSummary] = await Promise.all([
@@ -490,6 +546,7 @@ async function refreshAll() {
   renderDeployedDefinitions();
   renderWorkItems();
   renderInstances();
+  updateLibrarySim();
 }
 
 function setActiveTab(tabName) {
@@ -948,6 +1005,25 @@ function bindEvents() {
     if (!btn) return;
     state.selectedInstanceId = btn.dataset.selectInstance;
     renderInstances();
+    updateLibrarySim();
+  });
+
+  el("btnSimTogglePlay")?.addEventListener("click", () => {
+    if (!librarySim) return;
+    const playing = librarySim.togglePlay();
+    const btn = el("btnSimTogglePlay");
+    btn.textContent = playing ? "一時停止" : "再生";
+    btn.setAttribute("aria-pressed", playing ? "false" : "true");
+  });
+
+  el("btnSimCollapse")?.addEventListener("click", () => {
+    const body = el("librarySimBody");
+    const btn = el("btnSimCollapse");
+    if (!body || !btn) return;
+    const collapsed = !body.hidden;
+    body.hidden = collapsed;
+    btn.textContent = collapsed ? "展開する" : "折りたたむ";
+    btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
   });
 
   el("btnSelfTest").addEventListener("click", () => runIntegratedSelfTest());
@@ -1085,10 +1161,18 @@ async function initializeApp() {
       const tick = await runtime.tickDueTimers();
       if (tick.fired.length > 0) {
         await refreshAll();
-      } else if (state.activeTab === "instances" && state.selectedInstanceId) {
-        const current = state.instances.find((i) => i.instance_id === state.selectedInstanceId);
-        if (current?.timers?.some((t) => t.status === "pending")) {
-          await renderInstanceDetail();
+      } else {
+        const hasPendingTimer = state.instances.some((i) =>
+          i.timers?.some((t) => t.status === "pending"),
+        );
+        if (hasPendingTimer) {
+          updateLibrarySim();
+        }
+        if (state.activeTab === "instances" && state.selectedInstanceId) {
+          const current = state.instances.find((i) => i.instance_id === state.selectedInstanceId);
+          if (current?.timers?.some((t) => t.status === "pending")) {
+            await renderInstanceDetail();
+          }
         }
       }
     } catch {
@@ -1101,5 +1185,6 @@ async function initializeApp() {
 
 renderRoleSelector();
 renderTemplates();
+initLibrarySim();
 bindEvents();
 initializeApp();

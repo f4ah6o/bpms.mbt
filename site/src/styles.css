@@ -200,6 +200,113 @@ textarea {
   font-weight: 600;
 }
 
+.sim-panel {
+  margin: 0.75rem 1.5rem 0;
+  padding: 0.85rem 1.1rem;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+
+.sim-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.sim-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.sim-title-group h2 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.sim-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 3px rgba(31, 111, 84, 0.18);
+}
+
+.sim-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.btn-sm {
+  padding: 0.28rem 0.65rem;
+  font-size: 0.78rem;
+}
+
+.sim-body {
+  margin-top: 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.sim-body[hidden] {
+  display: none;
+}
+
+.sim-stage-wrap {
+  display: flex;
+  justify-content: center;
+  background: #dce8e0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.45rem;
+  overflow: hidden;
+}
+
+#librarySimCanvas {
+  width: min(100%, 720px);
+  height: auto;
+  aspect-ratio: 480 / 268;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  border-radius: 6px;
+  cursor: pointer;
+  display: block;
+}
+
+.sim-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.9rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.sim-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.sim-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.sim-hint {
+  margin-left: auto;
+  font-size: 0.76rem;
+}
+
 .tab-bar {
   display: flex;
   gap: 0.4rem;
