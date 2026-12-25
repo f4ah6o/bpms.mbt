@@ -364,7 +364,8 @@ test("IndexedDB v2 -> v3 migration: re-keys from record identity, rolls back on 
   const dbOk = `bpms_r4_mig_ok_${Date.now()}`;
   const dbCorrupt = `bpms_r4_mig_corrupt_${Date.now()}`;
   const dbBlocked = `bpms_r4_mig_blocked_${Date.now()}`;
-  await Promise.all([deleteDb(dbOk), deleteDb(dbCorrupt), deleteDb(dbBlocked)]);
+  const dbVersionChange = `bpms_r4_mig_vc_${Date.now()}`;
+  await Promise.all([deleteDb(dbOk), deleteDb(dbCorrupt), deleteDb(dbBlocked), deleteDb(dbVersionChange)]);
 
   try {
     // 1. Clean v2 -> v3 migration with interrupted first attempt + retry
@@ -483,16 +484,40 @@ test("IndexedDB v2 -> v3 migration: re-keys from record identity, rolls back on 
     await assert.rejects(() => storeBlocked.open(), (err) => err?.code === "db-blocked");
     assert.equal(versionChangeSeen, true);
     assert.equal(blockedCallbackFired, true);
+    // Close the blocking v2 handle so the pending upgrade can finish and clean up
+    blockingV2Db.close();
+    await storeBlocked.close();
 
-    // 3b. Now close on versionchange -> v3 upgrade completes cleanly
-    blockingV2Db.onversionchange = () => {
-      blockingV2Db.close();
+    // 3b. Separate v2 DB whose open handle closes on versionchange -> v3 upgrade completes cleanly
+    await seedV2Database(dbVersionChange, {
+      receipts: [
+        {
+          key: "tab::1::cmd",
+          instanceId: "tab::1",
+          commandId: "cmd",
+          payloadHash: "sha256-v1:cccc",
+          state: "completed",
+          response: { ok: true },
+        },
+      ],
+    });
+    const cooperativeV2Db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbVersionChange, 2);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let vcClosed = false;
+    cooperativeV2Db.onversionchange = () => {
+      vcClosed = true;
+      cooperativeV2Db.close();
     };
-    const recAfterUnblock = await storeBlocked.getReceipt("tab::1", "cmd");
+    const storeVc = new IndexedDbBpmsStore({ dbName: dbVersionChange, channelName: `ch_${dbVersionChange}` });
+    const recAfterUnblock = await storeVc.getReceipt("tab::1", "cmd");
+    assert.equal(vcClosed, true);
     assert.ok(recAfterUnblock);
     assert.equal(recAfterUnblock.key, makeReceiptKey("tab::1", "cmd"));
-    await storeBlocked.close();
+    await storeVc.close();
   } finally {
-    await Promise.all([deleteDb(dbOk), deleteDb(dbCorrupt), deleteDb(dbBlocked)]);
+    await Promise.all([deleteDb(dbOk), deleteDb(dbCorrupt), deleteDb(dbBlocked), deleteDb(dbVersionChange)]);
   }
 });
