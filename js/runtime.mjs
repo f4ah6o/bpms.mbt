@@ -212,9 +212,11 @@ export class BpmsRuntime {
     this.forms = forms;
   }
 
-  validateDefinition(xml) {
-    const inspected = inspectBpmnXml(xml);
-    const kernel = invokeKernel({ op: "validate_definition", ir: inspected.ir });
+  validateDefinition(xml, options = {}) {
+    const inspected = inspectBpmnXml(xml, options);
+    const kernel = inspected.ok
+      ? invokeKernel({ op: "validate_definition", ir: inspected.ir })
+      : { diagnostics: [] };
     const diagnostics = [...inspected.bpmnDiagnostics, ...(kernel.diagnostics ?? [])];
     for (const node of inspected.ir.nodes) {
       if (node.kind === "UserTask" && node.form_ref && !this.forms[node.form_ref]) {
@@ -229,6 +231,7 @@ export class BpmsRuntime {
     return {
       ok: diagnostics.length === 0,
       ir: inspected.ir,
+      availableProcesses: inspected.availableProcesses ?? [],
       diagnostics,
       warnings: inspected.warnings ?? [],
     };
@@ -238,19 +241,26 @@ export class BpmsRuntime {
    * Validates and prepares a definition record without writing to storage.
    * Used during two-phase migration so async SHA-256 work runs outside IDB transactions.
    */
-  async prepareDefinitionRecord({ xml, label = "", versionNumber = 1 }) {
-    const validation = this.validateDefinition(xml);
+  async prepareDefinitionRecord({ xml, label = "", versionNumber = 1, processId = undefined }) {
+    const validation = this.validateDefinition(xml, { processId });
     if (!validation.ok) {
-      return { ok: false, diagnostics: validation.diagnostics, warnings: validation.warnings };
+      return {
+        ok: false,
+        diagnostics: validation.diagnostics,
+        warnings: validation.warnings,
+        availableProcesses: validation.availableProcesses,
+      };
     }
-    const digest = await sha256HexUtf8(xml);
-    const definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+    const xmlDigest = await sha256HexUtf8(xml);
+    const selectedProcessId = validation.ir.process_id;
+    const definitionVersionId = `${selectedProcessId}@v${versionNumber}-${xmlDigest.slice(0, 8)}`;
     const definition = {
       definitionVersionId,
-      processId: validation.ir.process_id,
-      name: label || validation.ir.name || validation.ir.process_id,
+      processId: selectedProcessId,
+      name: label || validation.ir.name || selectedProcessId,
       version: versionNumber,
-      digest,
+      digest: xmlDigest,
+      xmlDigest,
       xml,
       ir: validation.ir,
       runtimeVersion: "bpms.mbt@0.1.0",
@@ -259,27 +269,34 @@ export class BpmsRuntime {
     return { ok: true, definition, warnings: validation.warnings };
   }
 
-  async deployDefinition({ xml, label = "" }) {
-    const validation = this.validateDefinition(xml);
+  async deployDefinition({ xml, label = "", processId = undefined }) {
+    const validation = this.validateDefinition(xml, { processId });
     if (!validation.ok) {
-      return { ok: false, diagnostics: validation.diagnostics, warnings: validation.warnings };
+      return {
+        ok: false,
+        diagnostics: validation.diagnostics,
+        warnings: validation.warnings,
+        availableProcesses: validation.availableProcesses,
+      };
     }
-    const digest = await sha256HexUtf8(xml);
+    const xmlDigest = await sha256HexUtf8(xml);
+    const selectedProcessId = validation.ir.process_id;
     const existing = await this.store.listDefinitions();
-    const sameProcess = existing.filter((d) => d.processId === validation.ir.process_id);
+    const sameProcess = existing.filter((d) => d.processId === selectedProcessId);
     let versionNumber = sameProcess.length + 1;
-    let definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+    let definitionVersionId = `${selectedProcessId}@v${versionNumber}-${xmlDigest.slice(0, 8)}`;
     const taken = new Set(existing.map((d) => d.definitionVersionId));
     while (taken.has(definitionVersionId)) {
       versionNumber += 1;
-      definitionVersionId = `${validation.ir.process_id}@v${versionNumber}-${digest.slice(0, 8)}`;
+      definitionVersionId = `${selectedProcessId}@v${versionNumber}-${xmlDigest.slice(0, 8)}`;
     }
     const record = {
       definitionVersionId,
-      processId: validation.ir.process_id,
-      name: label || validation.ir.name || validation.ir.process_id,
+      processId: selectedProcessId,
+      name: label || validation.ir.name || selectedProcessId,
       version: versionNumber,
-      digest,
+      digest: xmlDigest,
+      xmlDigest,
       xml,
       ir: validation.ir,
       runtimeVersion: "bpms.mbt@0.1.0",
@@ -360,7 +377,8 @@ export class BpmsRuntime {
       };
     }
 
-    const conditions = evaluateXorConditions(def.xml, immutableVariables);
+    const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
+    const conditions = evaluateXorConditions(def.xml, immutableVariables, selectedFlows);
     const plan = invokeKernel({
       op: "start_instance",
       ir: def.ir,
@@ -525,7 +543,8 @@ export class BpmsRuntime {
         ...(item ? { [`branch_${item.node_id}`]: structuredClone(immutableInput) } : {}),
       };
 
-      const conditions = evaluateXorConditions(def.xml, nextVariables);
+      const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
+      const conditions = evaluateXorConditions(def.xml, nextVariables, selectedFlows);
       const plan = invokeKernel({
         op: "complete_work_item",
         ir: def.ir,
@@ -591,7 +610,8 @@ export class BpmsRuntime {
       const timerPayload = { op: "fire_timer", timerId: timer.timer_id, stepKey: timer.step_key };
       const payloadHash = await hashCommandPayload(timerPayload);
       const legacyPayloadHash = hashPayload(timerPayload);
-      const conditions = evaluateXorConditions(def.xml, inst.variables ?? {});
+      const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
+      const conditions = evaluateXorConditions(def.xml, inst.variables ?? {}, selectedFlows);
       const plan = invokeKernel({
         op: "fire_timer",
         ir: def.ir,

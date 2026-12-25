@@ -409,7 +409,10 @@ export function resolveInitialLibraryDeployment({
 
   for (const existing of existingDefinitions) {
     const existingId = existing.definitionVersionId;
-    if (existingDigestByDefId.get(existingId) === initialDigest) {
+    if (
+      existingDigestByDefId.get(existingId) === initialDigest &&
+      (!initialDef.processId || existing.processId === initialDef.processId)
+    ) {
       return { action: "skip-existing-digest", definition: existing };
     }
   }
