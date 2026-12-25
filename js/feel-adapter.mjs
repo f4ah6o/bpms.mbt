@@ -6,8 +6,13 @@
  *   - When canonical Process IR (`ir`) is provided, synthesizes a minimal single-process
  *     BPMN XML strictly from `ir.flows` (zero regex XML re-parsing) so non-selected
  *     processes can never leak errors or exhaust the document expression budget.
+ *   - For legacy persisted definitions whose IR flows omit `condition_language`,
+ *     recovers per-flow condition language from `xml` via @f12o/bpmn's canonical
+ *     `exportProcessIR` (scoped to `ir.process_id`) so non-FEEL expressions are
+ *     never silently evaluated as FEEL.
  *   - No eval, arbitrary script execution, or variable mutation.
  */
+import * as bpmn from "@f12o/bpmn";
 import { evaluateExpressions } from "@f12o/bpmn/expressions";
 
 const DEFAULT_FEEL_LANGUAGE = "https://www.omg.org/spec/DMN/20191111/FEEL/";
@@ -27,25 +32,69 @@ function escapeXmlText(value) {
     .replace(/>/g, "&gt;");
 }
 
-function buildScopedConditionXml(ir, flowSet) {
+function recoverConditionLanguagesFromXml(xml, processId) {
+  if (typeof xml !== "string" || xml.length === 0) return null;
+  if (typeof bpmn.parse !== "function" || typeof bpmn.exportProcessIR !== "function") {
+    return null;
+  }
+  try {
+    const doc = bpmn.parse(xml);
+    const canonicalIr = bpmn.exportProcessIR(
+      doc,
+      typeof processId === "string" && processId.length > 0 ? { processId } : undefined,
+    );
+    const proc =
+      (canonicalIr?.processes ?? []).find((p) => !processId || p.id === processId) ??
+      canonicalIr?.processes?.[0];
+    if (!proc || !Array.isArray(proc.flows)) return null;
+    const langByFlowId = new Map();
+    for (const f of proc.flows) {
+      if (typeof f?.id === "string") {
+        langByFlowId.set(f.id, f.condition?.language ? String(f.condition.language).trim() : "");
+      }
+    }
+    return langByFlowId;
+  } catch {
+    return null;
+  }
+}
+
+function buildScopedConditionXml(ir, flowSet, rawXml) {
   const flows = (ir?.flows ?? []).filter((f) => {
     if (!f?.condition_expr) return false;
     if (flowSet && !flowSet.has(f.id)) return false;
     return true;
   });
-  if (flows.length === 0) return null;
+  if (flows.length === 0) return { xml: null, unrecoverableLegacy: false };
+
+  const needsRecovery = flows.some((f) => typeof f.condition_language !== "string");
+  let recoveredLangs = null;
+  if (needsRecovery) {
+    recoveredLangs = recoverConditionLanguagesFromXml(rawXml, ir?.process_id);
+    if (!recoveredLangs) {
+      // Cannot safely assume FEEL when legacy IR lacks condition_language and XML recovery failed.
+      return { xml: null, unrecoverableLegacy: true };
+    }
+  }
 
   const flowXml = flows
     .map((f) => {
-      const langAttr = f.condition_language
-        ? ` language="${escapeXmlAttr(f.condition_language)}"`
+      const resolvedLang =
+        typeof f.condition_language === "string"
+          ? f.condition_language
+          : (recoveredLangs?.get(f.id) ?? "");
+      const langAttr = resolvedLang
+        ? ` language="${escapeXmlAttr(resolvedLang)}"`
         : "";
       return `    <bpmn:sequenceFlow id="${escapeXmlAttr(f.id)}" sourceRef="${escapeXmlAttr(f.source || "s")}" targetRef="${escapeXmlAttr(f.target || "t")}"><bpmn:conditionExpression${langAttr}>${escapeXmlText(f.condition_expr)}</bpmn:conditionExpression></bpmn:sequenceFlow>`;
     })
     .join("\n");
 
   const procId = escapeXmlAttr(ir?.process_id || "selected_process");
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" expressionLanguage="${DEFAULT_FEEL_LANGUAGE}" id="ScopedFeelDefs">\n  <bpmn:process id="${procId}" isExecutable="true">\n${flowXml}\n  </bpmn:process>\n</bpmn:definitions>`;
+  return {
+    xml: `<?xml version="1.0" encoding="UTF-8"?>\n<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" expressionLanguage="${DEFAULT_FEEL_LANGUAGE}" id="ScopedFeelDefs">\n  <bpmn:process id="${procId}" isExecutable="true">\n${flowXml}\n  </bpmn:process>\n</bpmn:definitions>`,
+    unrecoverableLegacy: false,
+  };
 }
 
 export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null, ir = null) {
@@ -58,8 +107,26 @@ export function evaluateXorConditions(xml, variables = {}, allowedFlowIds = null
 
   let targetXml = xml;
   if (ir && Array.isArray(ir.flows)) {
-    targetXml = buildScopedConditionXml(ir, flowSet);
-    if (!targetXml) return [];
+    const scoped = buildScopedConditionXml(ir, flowSet, xml);
+    if (scoped.unrecoverableLegacy) {
+      if (typeof xml === "string" && xml.length > 0) {
+        targetXml = xml;
+      } else {
+        return [
+          {
+            flow_id: "*",
+            ok: false,
+            matched: false,
+            error: "Legacy IR is missing condition_language and source XML is unavailable",
+            error_kind: "missing-condition-language",
+          },
+        ];
+      }
+    } else if (!scoped.xml) {
+      return [];
+    } else {
+      targetXml = scoped.xml;
+    }
   }
 
   let results;
