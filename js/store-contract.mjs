@@ -250,8 +250,9 @@ export function canonicalJson(value) {
   const keys = Object.keys(value).sort();
   const parts = [];
   for (const k of keys) {
-    if (value[k] === undefined) continue;
-    parts.push(`${JSON.stringify(k)}:${canonicalJson(value[k])}`);
+    const desc = Object.getOwnPropertyDescriptor(value, k);
+    if (!desc || !Object.hasOwn(desc, "value") || desc.value === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${canonicalJson(desc.value)}`);
   }
   return `{${parts.join(",")}}`;
 }
