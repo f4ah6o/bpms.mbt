@@ -131,6 +131,9 @@ async function syncBpmn(pin, destDir) {
 
 async function syncWorkflows(pin, destDir) {
   const srcDir = await fetchPinnedRepo("workflows", pin.repo, pin.commit);
+  if (path.resolve(destDir) === path.resolve(REPO_ROOT, ".mooncakes", "f4ah6o", "workflows")) {
+    execFileSync("moon", ["tree"], { cwd: REPO_ROOT, stdio: "inherit" });
+  }
   const targetCoreDir = path.join(destDir, "src", "core");
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
