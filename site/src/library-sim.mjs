@@ -760,6 +760,13 @@ export class LibraryPixelSim {
 
   setScene(scene) {
     this.scene = scene;
+    const prevByInstance = new Map();
+    for (const prev of this.actorStates.values()) {
+      if (prev.instanceId && !prevByInstance.has(prev.instanceId)) {
+        prevByInstance.set(prev.instanceId, { gx: prev.renderGx, gy: prev.renderGy });
+      }
+    }
+
     const nextIds = new Set();
     for (const actor of scene.actors) {
       nextIds.add(actor.id);
@@ -770,13 +777,16 @@ export class LibraryPixelSim {
           targetGy: actor.gy,
         });
       } else {
+        const inherited = actor.instanceId ? prevByInstance.get(actor.instanceId) : null;
+        const startGx = inherited ? inherited.gx : actor.ambient ? actor.gx : 0.4;
+        const startGy = inherited ? inherited.gy : actor.ambient ? actor.gy : 6.2;
         this.actorStates.set(actor.id, {
           ...actor,
-          renderGx: actor.gx,
-          renderGy: actor.gy,
+          renderGx: startGx,
+          renderGy: startGy,
           targetGx: actor.gx,
           targetGy: actor.gy,
-          moving: false,
+          moving: Math.hypot(actor.gx - startGx, actor.gy - startGy) > 0.04,
         });
       }
     }
@@ -840,7 +850,7 @@ export class LibraryPixelSim {
       const dy = actor.targetGy - actor.renderGy;
       const dist = Math.hypot(dx, dy);
       if (dist > 0.04) {
-        const speed = 0.08;
+        const speed = 0.06;
         actor.renderGx += (dx / dist) * Math.min(speed, dist);
         actor.renderGy += (dy / dist) * Math.min(speed, dist);
         actor.moving = true;

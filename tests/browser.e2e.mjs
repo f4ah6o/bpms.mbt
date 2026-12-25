@@ -194,6 +194,17 @@ async function run() {
     await page1.click("#btnInstFlow");
     assert.ok((await page1.locator("#instanceSvgViewport svg").count()) >= 1);
 
+    // 9. Verify 2.5D simulation Auto-Demo button starts and stops cleanly
+    await page1.click("#btnSimAutoDemo");
+    await page1.waitForFunction(
+      () => document.getElementById("librarySimCanvas")?.dataset.simAutoDemo === "true",
+    );
+    assert.equal(await page1.getAttribute("#btnSimAutoDemo", "aria-pressed"), "true");
+    await page1.waitForTimeout(300);
+    await page1.click("#btnSimAutoDemo");
+    assert.equal(await page1.getAttribute("#btnSimAutoDemo", "aria-pressed"), "false");
+    assert.equal(await page1.getAttribute("#librarySimCanvas", "data-sim-auto-demo"), "false");
+
     assert.deepEqual(errors, [], `Expected zero browser errors, got: ${errors.join("; ")}`);
     console.log("Playwright Chromium E2E passed (including real-time PT10S timer, multi-tab sync, reload persistence, version pinning, and isolated self-test).");
     await page2.close();
