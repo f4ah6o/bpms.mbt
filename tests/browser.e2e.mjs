@@ -79,9 +79,10 @@ async function run() {
         nonTransparent,
       };
     });
-    assert.ok(simMetrics && simMetrics.width === 480 && simMetrics.height === 268, "Expected 480x268 2.5D simulation canvas");
+    assert.ok(simMetrics && simMetrics.width === 480 && simMetrics.height === 300, "Expected 480x300 2.5D simulation canvas");
     assert.ok(simMetrics.nonTransparent > 10_000, "Expected rendered 2.5D pixel-art scene");
     assert.equal(simMetrics.stage, "idle", "Expected initial simulation stage to be idle");
+    assert.ok((await page.locator("#simBpmnViewport svg").count()) >= 1, "Expected live BPMN SVG next to 2.5D simulation");
 
     await page.click("#btnSimTogglePlay");
     assert.equal(await page.getAttribute("#btnSimTogglePlay", "aria-pressed"), "true");
