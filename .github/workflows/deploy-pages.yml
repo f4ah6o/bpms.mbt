@@ -39,10 +39,7 @@ jobs:
         env:
           GITHUB_SHA: ${{ github.sha }}
         run: |
-          moon update
-          npm ci
-          node scripts/sync-pinned-upstreams.mjs
-          npm run build:core
+          npm run bootstrap
           npm run build:site
           test -f site/dist/index.html
           test -f site/dist/.nojekyll
