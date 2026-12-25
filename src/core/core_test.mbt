@@ -856,6 +856,6 @@ test "cross-backend deterministic trace produces identical snapshots across nati
   inspect(cur.tokens.length(), content="0")
   inspect(
     trace.join("|"),
-    content="task_c@r2=complete-work-item:task_c->inner_join;status:waiting|task_a@r3=complete-work-item:task_a->outer_join;status:waiting|task_b@r4=complete-work-item:task_b->inner_join;parallel-join:inner_join->outer_join;parallel-join:outer_join->end;end:end->end;status:completed",
+    content="task_c@r2=complete-work-item:task_c->task_c;flow:task_c->inner_join;status:waiting|task_a@r3=complete-work-item:task_a->task_a;flow:task_a->outer_join;status:waiting|task_b@r4=complete-work-item:task_b->task_b;flow:task_b->inner_join;parallel-join:inner_join->outer_join;parallel-join:outer_join->end;end:end->;status:completed",
   )
 }
