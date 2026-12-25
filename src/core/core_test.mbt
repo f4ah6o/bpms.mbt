@@ -456,3 +456,33 @@ test "parallel gateway split isolates activation frames so concurrent tokens nev
   inspect(after_match.tokens.length(), content="1")
   inspect(after_match.tokens[0].frame, content="202")
 }
+
+///|
+test "durable planner delegates receipt, revision, timer, and recovery decisions to workflows.mbt" {
+  inspect(check_receipt_status("", "", "hash-1"), content="new")
+  inspect(check_receipt_status("completed", "hash-1", "hash-1"), content="replay")
+  inspect(check_receipt_status("in-progress", "hash-1", "hash-1"), content="in-progress")
+  inspect(check_receipt_status("completed", "hash-1", "hash-2"), content="conflict")
+
+  let ir = library_return_ir()
+  let s0 = plan_start_instance(ir, "rev-case", "def-v1", "c0", "counter-01", [], 1000.0)
+  let act = s0.snapshot.work_items[0].activation_id
+  let bad_neg = plan_claim_work_item(s0.snapshot, -1, act, "c-neg", "counter-01", "library.counter", 1100.0)
+  inspect(bad_neg.ok, content="false")
+  inspect(bad_neg.error_code, content="revision-conflict")
+  let bad_stale = plan_claim_work_item(s0.snapshot, 99, act, "c-stale", "counter-01", "library.counter", 1100.0)
+  inspect(bad_stale.ok, content="false")
+  inspect(bad_stale.error_code, content="revision-conflict")
+
+  inspect(decide_instance_recovery(s0.snapshot, 1000.0), content="resume")
+  let completed_snap : InstanceSnapshot = { ..s0.snapshot, status: "completed", work_items: [], timers: [] }
+  inspect(decide_instance_recovery(completed_snap, 1000.0), content="skip")
+  let waiting_timer_snap : InstanceSnapshot = {
+    ..s0.snapshot,
+    status: "waiting",
+    work_items: [],
+    timers: [{ timer_id: "t1", instance_id: "rev-case", activation_id: "act-t1", node_id: "holdShelf", step_key: "timer:holdShelf:1", generation: 1, due_at_ms: 5000.0, status: "pending" }],
+  }
+  inspect(decide_instance_recovery(waiting_timer_snap, 4999.0), content="wait")
+  inspect(decide_instance_recovery(waiting_timer_snap, 5000.0), content="resume")
+}

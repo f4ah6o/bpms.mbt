@@ -9,17 +9,26 @@ pub fn check_receipt_status(
   existing_hash : String,
   incoming_hash : String,
 ) -> String {
-  if existing_state == "" {
-    return "new"
-  }
-  if existing_hash != incoming_hash {
-    return "conflict"
-  }
-  if @wf.should_replay_output(existing_state) {
+  let effective_existing = if existing_state == "" { "" } else { existing_hash }
+  let decision = @wf.check_receipt(effective_existing, incoming_hash)
+  if decision == "accept" {
+    "new"
+  } else if decision == "conflict" {
+    "conflict"
+  } else if @wf.should_replay_output(existing_state) {
     "replay"
   } else {
     "in-progress"
   }
+}
+
+///|
+fn timer_decision(
+  timer : TimerRecord,
+  observed_time_ms : Double,
+) -> String {
+  let wf_status = if timer.status == "pending" { "waiting" } else { timer.status }
+  @wf.decide_timer(observed_time_ms, timer.due_at_ms, wf_status)
 }
 
 ///|
@@ -29,12 +38,22 @@ pub fn find_due_timers(
 ) -> Array[TimerRecord] {
   let due : Array[TimerRecord] = []
   for timer in snap.timers {
-    if timer.status == "pending" &&
-      @wf.deadline_ready(observed_time_ms, timer.due_at_ms) {
+    if timer_decision(timer, observed_time_ms) == "fire" {
       due.push(timer)
     }
   }
   due
+}
+
+///|
+pub fn decide_instance_recovery(
+  snap : InstanceSnapshot,
+  observed_time_ms : Double,
+) -> String {
+  let wf_status = if snap.status == "waiting" { "waiting" } else { snap.status }
+  let has_due_timer = !find_due_timers(snap, observed_time_ms).is_empty()
+  let has_open_work = has_any_open_work_item(snap.work_items)
+  @wf.decide_recovery(wf_status, has_due_timer, has_open_work)
 }
 
 ///|
@@ -154,7 +173,7 @@ pub fn plan_claim_work_item(
       "Instance status '" + snap.status + "' cannot be mutated",
     )
   }
-  if snap.revision != expected_revision {
+  if expected_revision < 0 || !@wf.check_revision(expected_revision, snap.revision) {
     return reject_plan(
       snap,
       expected_revision,
@@ -255,7 +274,7 @@ pub fn plan_complete_work_item(
       "Instance status '" + snap.status + "' cannot accept task completion",
     )
   }
-  if snap.revision != expected_revision {
+  if expected_revision < 0 || !@wf.check_revision(expected_revision, snap.revision) {
     return reject_plan(
       snap,
       expected_revision,
@@ -441,7 +460,7 @@ pub fn plan_fire_timer(
       "Instance status '" + snap.status + "' cannot fire timer",
     )
   }
-  if snap.revision != expected_revision {
+  if expected_revision < 0 || !@wf.check_revision(expected_revision, snap.revision) {
     return reject_plan(
       snap,
       expected_revision,
@@ -467,7 +486,8 @@ pub fn plan_fire_timer(
       "Timer not found: " + timer_id,
     )
   }
-  if timer.status != "pending" {
+  let decision = timer_decision(timer, observed_time_ms)
+  if decision == "ignore" {
     return reject_plan(
       snap,
       expected_revision,
@@ -475,7 +495,7 @@ pub fn plan_fire_timer(
       "Timer " + timer_id + " is already " + timer.status,
     )
   }
-  if !@wf.deadline_ready(observed_time_ms, timer.due_at_ms) {
+  if decision == "wait" {
     return reject_plan(
       snap,
       expected_revision,
