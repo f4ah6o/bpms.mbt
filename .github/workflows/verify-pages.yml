@@ -14,6 +14,9 @@ jobs:
   verify-live:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
@@ -21,8 +24,7 @@ jobs:
 
       - name: Install Playwright Chromium
         run: |
-          npm init -y >/dev/null 2>&1
-          npm install playwright@1.52.0 >/dev/null 2>&1
+          npm ci
           npx playwright install --with-deps chromium
 
       - name: Verify live GitHub Pages URL, version.json, and browser self-test
