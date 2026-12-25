@@ -259,7 +259,7 @@ function renderWorkItems() {
       const inst = instMap.get(item.instance_id);
       const def = inst ? defMap.get(inst.definition_version_id) : null;
       const formSpec = item.form_ref ? FORM_REGISTRY[item.form_ref] : null;
-      const claimedBy = item.claimed_by ? `担当: ${escapeHtml(item.claimed_by)}` : "未引受";
+      const claimedBy = item.assignee ? `担当: ${escapeHtml(item.assignee)}` : "未引受";
 
       const formBody = formSpec
         ? `
@@ -267,7 +267,7 @@ function renderWorkItems() {
             ${renderWorkFormFields(formSpec, item, inst?.variables ?? {})}
             <div class="button-row">
               ${
-                item.claimed_by
+                item.assignee
                   ? ""
                   : `<button type="button" class="btn btn-secondary" data-action="claim-work" data-instance-id="${escapeHtml(item.instance_id)}" data-activation-id="${escapeHtml(item.activation_id)}">担当を引き受ける</button>`
               }
@@ -285,7 +285,7 @@ function renderWorkItems() {
         <div class="item-card" data-work-activation="${escapeHtml(item.activation_id)}">
           <div class="item-top">
             <div>
-              <strong>${escapeHtml(item.name || item.node_id)}</strong>
+              <strong>${escapeHtml(item.node_name || item.node_id)}</strong>
               <span class="badge badge-running">${escapeHtml(item.candidate_role)}</span>
             </div>
             ${!formSpec ? `<span class="badge badge-warn">要確認</span>` : `<span class="muted">${claimedBy}</span>`}
@@ -379,7 +379,7 @@ async function renderInstanceDetail() {
               (j) => `
               <tr>
                 <td>${escapeHtml(j.revision)}</td>
-                <td><code>${escapeHtml(j.action)}</code></td>
+                <td><code>${escapeHtml(j.command_kind || j.action || "-")}</code></td>
                 <td>${escapeHtml(j.actor)}</td>
                 <td><code>${escapeHtml(j.command_id)}</code></td>
                 <td>${escapeHtml(formatTime(j.observed_time_ms))}</td>

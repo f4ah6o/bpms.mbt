@@ -404,18 +404,23 @@ export function buildArchiveEntries(archivedRecords, nowMs = Date.now(), reason 
 
 export function summarizeArchivedEntries(entries) {
   const counts = createEmptyCounts();
+  let total = 0;
   for (const entry of entries ?? []) {
     if (entry && typeof entry.store === "string" && entry.store in counts) {
       counts[entry.store] += 1;
+      total += 1;
     }
   }
-  return counts;
+  return { total, counts };
 }
 
 export function buildLegacyArchiveExport(entries, exportedAtMs = Date.now()) {
+  const summary = summarizeArchivedEntries(entries);
   const out = {
     format: LEGACY_ARCHIVE_FORMAT,
     exportedAtMs,
+    total: summary.total,
+    counts: summary.counts,
     ...createEmptySnapshot(),
   };
   for (const entry of entries ?? []) {

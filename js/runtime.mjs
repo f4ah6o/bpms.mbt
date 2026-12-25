@@ -15,6 +15,15 @@ function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
 }
 
+function withActiveNodes(snapshot, variables) {
+  const activeNodes = [...new Set((snapshot.tokens ?? []).map((t) => t.node_id))];
+  return {
+    ...snapshot,
+    active_nodes: activeNodes,
+    variables: structuredClone(variables ?? {}),
+  };
+}
+
 function makeId(prefix) {
   if (typeof crypto !== "undefined" && crypto.randomUUID) {
     return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -190,7 +199,7 @@ export class BpmsRuntime {
       };
     }
 
-    const nextInstance = { ...plan.snapshot, variables: structuredClone(variables) };
+    const nextInstance = withActiveNodes(plan.snapshot, variables);
     const response = { instance: nextInstance, transitions: plan.transitions };
     const commit = await this.store.commitPlan({
       instanceId,
@@ -224,7 +233,7 @@ export class BpmsRuntime {
     });
     if (!plan.ok) return plan;
 
-    const nextInstance = { ...plan.snapshot, variables: structuredClone(inst.variables ?? {}) };
+    const nextInstance = withActiveNodes(plan.snapshot, inst.variables ?? {});
     const response = { instance: nextInstance };
     const commit = await this.store.commitPlan({
       instanceId,
@@ -318,7 +327,7 @@ export class BpmsRuntime {
         };
       }
 
-      const nextInstance = { ...plan.snapshot, variables: nextVariables };
+      const nextInstance = withActiveNodes(plan.snapshot, nextVariables);
       const response = { instance: nextInstance, transitions: plan.transitions };
       const commit = await this.store.commitPlan({
         instanceId,
@@ -367,7 +376,7 @@ export class BpmsRuntime {
       });
       if (!plan.ok) continue;
 
-      const nextInstance = { ...plan.snapshot, variables: structuredClone(inst.variables ?? {}) };
+      const nextInstance = withActiveNodes(plan.snapshot, inst.variables ?? {});
       const response = { instance: nextInstance, transitions: plan.transitions };
       const commit = await this.store.commitPlan({
         instanceId: timer.instance_id,

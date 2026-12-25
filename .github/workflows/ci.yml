@@ -45,23 +45,7 @@ jobs:
           npm run build:core
 
       - name: Install npm dependencies
-        id: npm_install
-        run: |
-          if [ -f package-lock.json ]; then
-            echo "bootstrapped=false" >> "$GITHUB_OUTPUT"
-            npm ci
-          else
-            echo "bootstrapped=true" >> "$GITHUB_OUTPUT"
-            npm install
-          fi
-
-      - name: Upload generated package-lock.json when bootstrapping
-        if: steps.npm_install.outputs.bootstrapped == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-lockfile
-          path: package-lock.json
-          retention-days: 7
+        run: npm ci
 
       - name: Run Node.js unit, integration, migration, and integrity tests
         run: npm run test:js
