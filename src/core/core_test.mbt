@@ -486,3 +486,88 @@ test "durable planner delegates receipt, revision, timer, and recovery decisions
   inspect(decide_instance_recovery(waiting_timer_snap, 4999.0), content="wait")
   inspect(decide_instance_recovery(waiting_timer_snap, 5000.0), content="resume")
 }
+
+///|
+fn nested_parallel_ir() -> ProcessIr {
+  {
+    process_id: "nested_parallel",
+    name: "Nested Parallel",
+    is_executable: true,
+    nodes: [
+      { id: "start", kind: "StartEvent", name: "Start", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "outer_fork", kind: "ParallelGateway", name: "Outer Fork", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "task_a", kind: "UserTask", name: "A", candidate_role: "staff", form_ref: "form_a", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "inner_fork", kind: "ParallelGateway", name: "Inner Fork", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "task_b", kind: "UserTask", name: "B", candidate_role: "staff", form_ref: "form_b", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "task_c", kind: "UserTask", name: "C", candidate_role: "staff", form_ref: "form_c", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "inner_join", kind: "ParallelGateway", name: "Inner Join", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "outer_join", kind: "ParallelGateway", name: "Outer Join", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+      { id: "end", kind: "EndEvent", name: "End", candidate_role: "", form_ref: "", default_flow: "", timer_duration_ms: 0.0 },
+    ],
+    flows: [
+      { id: "f0", source: "start", target: "outer_fork", condition_expr: "", is_default: false },
+      { id: "f_oa", source: "outer_fork", target: "task_a", condition_expr: "", is_default: false },
+      { id: "f_oi", source: "outer_fork", target: "inner_fork", condition_expr: "", is_default: false },
+      { id: "f_ib", source: "inner_fork", target: "task_b", condition_expr: "", is_default: false },
+      { id: "f_ic", source: "inner_fork", target: "task_c", condition_expr: "", is_default: false },
+      { id: "f_bi", source: "task_b", target: "inner_join", condition_expr: "", is_default: false },
+      { id: "f_ci", source: "task_c", target: "inner_join", condition_expr: "", is_default: false },
+      { id: "f_ao", source: "task_a", target: "outer_join", condition_expr: "", is_default: false },
+      { id: "f_io", source: "inner_join", target: "outer_join", condition_expr: "", is_default: false },
+      { id: "f_end", source: "outer_join", target: "end", condition_expr: "", is_default: false },
+    ],
+  }
+}
+
+///|
+fn find_open_activation(snap : InstanceSnapshot, node_id : String) -> String {
+  for w in snap.work_items {
+    if w.node_id == node_id && w.status == "open" {
+      return w.activation_id
+    }
+  }
+  ""
+}
+
+///|
+test "nested parallel AND-join completes across all 6 completion orders of (A, B, C)" {
+  let ir = nested_parallel_ir()
+  inspect(validate_process_ir(ir).length(), content="0")
+  let orders : Array[Array[String]] = [
+    ["task_a", "task_b", "task_c"],
+    ["task_a", "task_c", "task_b"],
+    ["task_b", "task_a", "task_c"],
+    ["task_b", "task_c", "task_a"],
+    ["task_c", "task_a", "task_b"],
+    ["task_c", "task_b", "task_a"],
+  ]
+  for i = 0; i < orders.length(); i = i + 1 {
+    let order = orders[i]
+    let inst_id = "nested-order-" + i.to_string()
+    let s0 = plan_start_instance(ir, inst_id, "def-v1", "c0", "staff", [], 1000.0)
+    inspect(s0.ok, content="true")
+    let mut cur = s0.snapshot
+    let mut rev : Int32 = 1
+    for step = 0; step < order.length(); step = step + 1 {
+      let node_id = order[step]
+      let act = find_open_activation(cur, node_id)
+      inspect(act != "", content="true")
+      let p = plan_complete_work_item(
+        ir,
+        cur,
+        rev,
+        act,
+        "c-" + step.to_string(),
+        "staff",
+        "staff",
+        [],
+        2000.0 + step.to_double() * 100.0,
+      )
+      inspect(p.ok, content="true")
+      cur = p.snapshot
+      rev = p.next_revision
+    }
+    inspect(cur.status, content="completed")
+    inspect(cur.tokens.length(), content="0")
+  }
+}
