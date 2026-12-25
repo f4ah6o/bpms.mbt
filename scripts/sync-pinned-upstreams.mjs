@@ -135,7 +135,11 @@ async function syncWorkflows(pin, destDir) {
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
     if (fs.existsSync(path.join(srcDir, "moon.mod.json"))) {
-      fs.copyFileSync(path.join(srcDir, "moon.mod.json"), path.join(destDir, "moon.mod.json"));
+      for (const modFile of ["moon.mod", "moon.mod.json"]) {
+    if (fs.existsSync(path.join(srcDir, modFile))) {
+      fs.copyFileSync(path.join(srcDir, modFile), path.join(destDir, modFile));
+    }
+  }
     }
   }
   copyDir(path.join(srcDir, "src", "core"), targetCoreDir);
