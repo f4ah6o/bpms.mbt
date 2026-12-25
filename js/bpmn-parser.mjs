@@ -1,51 +1,9 @@
 /**
- * Extracts executable Process IR from BPMN 2.0 XML without relying on DOMParser,
- * so it runs identically in Node.js, browser main thread, and Dedicated Web Workers.
- * Uses @f12o/bpmn for full XML parsing, semantics validation, and linting.
+ * Extracts executable Process IR from BPMN 2.0 XML using @f12o/bpmn's canonical
+ * Process IR exporter (`exportProcessIR`), with zero regex XML parsing and zero
+ * DOMParser dependency so it runs identically in Node.js, browser, and Workers.
  */
 import * as bpmn from "@f12o/bpmn";
-
-const TAG_KIND_MAP = {
-  startEvent: "StartEvent",
-  endEvent: "EndEvent",
-  userTask: "UserTask",
-  exclusiveGateway: "ExclusiveGateway",
-  parallelGateway: "ParallelGateway",
-  intermediateCatchEvent: "IntermediateCatchEvent",
-  scriptTask: "ScriptTask",
-  serviceTask: "ServiceTask",
-  sendTask: "SendTask",
-  receiveTask: "ReceiveTask",
-  manualTask: "ManualTask",
-  businessRuleTask: "BusinessRuleTask",
-  task: "Task",
-  inclusiveGateway: "InclusiveGateway",
-  eventBasedGateway: "EventBasedGateway",
-  complexGateway: "ComplexGateway",
-  subProcess: "SubProcess",
-  callActivity: "CallActivity",
-  boundaryEvent: "BoundaryEvent",
-  intermediateThrowEvent: "IntermediateThrowEvent",
-};
-
-function decodeXmlEntities(text) {
-  return String(text ?? "")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
-
-function parseAttrs(attrText) {
-  const attrs = {};
-  const re = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let m;
-  while ((m = re.exec(attrText)) !== null) {
-    attrs[m[1]] = decodeXmlEntities(m[2] ?? m[3] ?? "");
-  }
-  return attrs;
-}
 
 export function parseIsoDurationMs(text) {
   const trimmed = String(text ?? "").trim();
@@ -59,108 +17,119 @@ export function parseIsoDurationMs(text) {
   return 0;
 }
 
-function extractProcessBlock(xml) {
-  const openRe = /<(?:[\w-]+:)?process\b([^>]*)>/i;
-  const openMatch = openRe.exec(xml);
-  if (!openMatch) return null;
-  const attrs = parseAttrs(openMatch[1]);
-  const startIdx = openMatch.index + openMatch[0].length;
-  const closeRe = /<\/(?:[\w-]+:)?process\s*>/i;
-  const rest = xml.slice(startIdx);
-  const closeMatch = closeRe.exec(rest);
-  const body = closeMatch ? rest.slice(0, closeMatch.index) : rest;
-  return { attrs, body };
+function emptyProcessIr() {
+  return {
+    ir_version: "bpmn.mbt/process-ir@1",
+    process_id: "",
+    name: "",
+    is_executable: false,
+    nodes: [],
+    flows: [],
+    canonical_ir: null,
+  };
 }
 
-export function parseProcessIr(xml) {
-  const block = extractProcessBlock(xml);
-  if (!block) {
+function assertCanonicalExporter() {
+  if (typeof bpmn.exportProcessIR !== "function") {
+    throw new Error(
+      "@f12o/bpmn does not expose exportProcessIR(); run `node scripts/sync-pinned-upstreams.mjs` to sync the pinned bpmn.mbt commit.",
+    );
+  }
+}
+
+/**
+ * Adapts canonical `bpmn.mbt/process-ir@1` output to the BPMS MoonBit engine's
+ * ProcessIr schema while preserving `ir_version` and `canonical_ir`.
+ */
+export function adaptCanonicalProcessIr(canonicalIr, options = {}) {
+  const processes = Array.isArray(canonicalIr?.processes) ? canonicalIr.processes : [];
+  let proc = null;
+  if (options.processId) {
+    proc = processes.find((p) => p.id === options.processId) ?? null;
+  } else {
+    proc = processes.find((p) => p.is_executable) ?? processes[0] ?? null;
+  }
+  if (!proc) {
     return {
-      process_id: "",
-      name: "",
-      is_executable: false,
-      nodes: [],
-      flows: [],
+      ...emptyProcessIr(),
+      ir_version: canonicalIr?.ir_version ?? "bpmn.mbt/process-ir@1",
+      canonical_ir: canonicalIr ?? null,
     };
   }
-  const { attrs, body } = block;
-  const nodes = [];
-  const flows = [];
 
-  const tagNames = Object.keys(TAG_KIND_MAP).join("|");
-  const nodeRe = new RegExp(
-    `<(?:[\\w-]+:)?(${tagNames})\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/(?:[\\w-]+:)?\\1\\s*>)`,
-    "g",
-  );
-  let m;
-  while ((m = nodeRe.exec(body)) !== null) {
-    const localTag = m[1];
-    const nodeAttrs = parseAttrs(m[2] ?? "");
-    const inner = m[3] ?? "";
-    const kind = TAG_KIND_MAP[localTag] ?? localTag;
-
+  const nodes = (proc.nodes ?? []).map((node) => {
     let candidate_role = "";
     let form_ref = "";
-    const workMatch = /<(?:[\w-]+:)?work\b([^>]*?)\/?>/.exec(inner);
-    if (workMatch) {
-      const workAttrs = parseAttrs(workMatch[1]);
-      candidate_role = workAttrs.candidateRole ?? "";
-      form_ref = workAttrs.formRef ?? "";
-    }
-
-    let timer_duration_ms = 0;
-    if (kind === "IntermediateCatchEvent") {
-      const durMatch = /<(?:[\w-]+:)?timeDuration\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?timeDuration\s*>/.exec(inner);
-      if (durMatch) {
-        timer_duration_ms = parseIsoDurationMs(decodeXmlEntities(durMatch[1]));
+    for (const ext of node.extensions ?? []) {
+      if (ext.local_name === "work") {
+        candidate_role = ext.attributes?.candidateRole ?? candidate_role;
+        form_ref = ext.attributes?.formRef ?? form_ref;
       }
     }
 
-    nodes.push({
-      id: nodeAttrs.id ?? "",
-      kind,
-      name: nodeAttrs.name ?? nodeAttrs.id ?? "",
+    let timer_duration_ms = 0;
+    if (node.kind === "IntermediateCatchEvent") {
+      for (const ed of node.event_definitions ?? []) {
+        if ((ed.kind === "TimerEventDefinition" || ed.kind === "timer") && ed.time_duration) {
+          timer_duration_ms = parseIsoDurationMs(ed.time_duration);
+          break;
+        }
+      }
+    }
+
+    return {
+      id: node.id ?? "",
+      kind: node.kind ?? "",
+      name: node.name || node.id || "",
       candidate_role,
       form_ref,
-      default_flow: nodeAttrs.default ?? "",
+      default_flow: node.default_flow ?? "",
       timer_duration_ms,
-    });
-  }
+    };
+  });
 
-  const flowRe = /<(?:[\w-]+:)?sequenceFlow\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[\w-]+:)?sequenceFlow\s*>)/g;
-  const defaultFlowIds = new Set(nodes.map((n) => n.default_flow).filter(Boolean));
-  while ((m = flowRe.exec(body)) !== null) {
-    const fAttrs = parseAttrs(m[1] ?? "");
-    const inner = m[2] ?? "";
-    let condition_expr = "";
-    const condMatch = /<(?:[\w-]+:)?conditionExpression\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?conditionExpression\s*>/.exec(inner);
-    if (condMatch) {
-      condition_expr = decodeXmlEntities(condMatch[1]).trim();
-    }
-    const id = fAttrs.id ?? "";
-    flows.push({
-      id,
-      source: fAttrs.sourceRef ?? "",
-      target: fAttrs.targetRef ?? "",
-      condition_expr,
-      is_default: defaultFlowIds.has(id),
-    });
-  }
+  const flows = (proc.flows ?? []).map((flow) => ({
+    id: flow.id ?? "",
+    source: flow.source ?? "",
+    target: flow.target ?? "",
+    condition_expr: flow.condition?.expression ? String(flow.condition.expression).trim() : "",
+    is_default: Boolean(flow.is_default),
+  }));
 
   return {
-    process_id: attrs.id ?? "",
-    name: attrs.name ?? attrs.id ?? "",
-    is_executable: String(attrs.isExecutable ?? "").toLowerCase() === "true",
+    ir_version: canonicalIr.ir_version ?? "bpmn.mbt/process-ir@1",
+    process_id: proc.id ?? "",
+    name: proc.name || proc.id || "",
+    is_executable: Boolean(proc.is_executable),
     nodes,
     flows,
+    canonical_ir: canonicalIr,
   };
+}
+
+export function parseProcessIr(xml, options = {}) {
+  assertCanonicalExporter();
+  let doc;
+  try {
+    doc = bpmn.parse(xml);
+  } catch {
+    return emptyProcessIr();
+  }
+  const exportOpts = options.processId ? { processId: options.processId } : undefined;
+  try {
+    const canonicalIr = bpmn.exportProcessIR(doc, exportOpts);
+    return adaptCanonicalProcessIr(canonicalIr, options);
+  } catch {
+    return emptyProcessIr();
+  }
 }
 
 /**
  * Validates BPMN XML with @f12o/bpmn (parse + validateSemantics + lint)
- * and extracts the Process IR for the MoonBit BPMS engine.
+ * and extracts the canonical Process IR for the MoonBit BPMS engine.
  */
-export function inspectBpmnXml(xml) {
+export function inspectBpmnXml(xml, options = {}) {
+  assertCanonicalExporter();
   let doc;
   const bpmnDiagnostics = [];
   try {
@@ -169,10 +138,10 @@ export function inspectBpmnXml(xml) {
     return {
       ok: false,
       doc: null,
-      ir: parseProcessIr(xml),
+      ir: emptyProcessIr(),
       bpmnDiagnostics: [
         {
-          element_id: "",
+          element_id: err?.diagnostic?.element_id ?? "",
           code: err?.diagnostic?.code ?? "xml-parse-error",
           reason: err?.message ?? "Failed to parse BPMN XML",
           fix: "Check BPMN 2.0 XML syntax and namespaces",
@@ -180,6 +149,7 @@ export function inspectBpmnXml(xml) {
       ],
     };
   }
+
   const semIssues = bpmn.validateSemantics(doc) ?? [];
   for (const issue of semIssues) {
     if (issue.severity === "error") {
@@ -193,11 +163,43 @@ export function inspectBpmnXml(xml) {
   }
   const lintIssues = bpmn.lint(doc) ?? [];
   const warnings = lintIssues.filter((i) => i.severity !== "error");
-  const ir = parseProcessIr(xml);
+
+  const exportOpts = options.processId ? { processId: options.processId } : undefined;
+  let canonicalIr = null;
+  try {
+    canonicalIr = bpmn.exportProcessIR(doc, exportOpts);
+  } catch (err) {
+    bpmnDiagnostics.push({
+      element_id: err?.diagnostic?.element_id ?? options.processId ?? "",
+      code: err?.diagnostic?.code ?? "process-ir-error",
+      reason: err?.message ?? "Failed to export canonical Process IR",
+      fix: "Check processId selection and BPMN 2.0 process definitions",
+    });
+    return {
+      ok: false,
+      doc,
+      ir: emptyProcessIr(),
+      canonicalIr: null,
+      bpmnDiagnostics,
+      warnings,
+    };
+  }
+  for (const diag of canonicalIr.diagnostics ?? []) {
+    if (diag.severity === "error") {
+      bpmnDiagnostics.push({
+        element_id: diag.element_id ?? "",
+        code: diag.code ?? "process-ir-error",
+        reason: diag.message ?? "Process IR export error",
+        fix: "Check processId selection and BPMN 2.0 process definitions",
+      });
+    }
+  }
+  const ir = adaptCanonicalProcessIr(canonicalIr, options);
   return {
     ok: bpmnDiagnostics.length === 0,
     doc,
     ir,
+    canonicalIr,
     bpmnDiagnostics,
     warnings,
   };

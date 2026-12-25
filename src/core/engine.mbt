@@ -701,12 +701,13 @@ pub fn advance_marking(
           }
         } else {
           tokens = remove_tokens_by_serial(tokens, [tok.serial])
+          let split_frame = if out.length() > 1 { tok.serial } else { tok.frame }
           for flow in out {
             let new_tok : Token = {
               serial: next_serial,
               node_id: flow.target,
               arrived_by: flow.id,
-              frame: tok.frame,
+              frame: split_frame,
             }
             next_serial += 1
             tokens.push(new_tok)
