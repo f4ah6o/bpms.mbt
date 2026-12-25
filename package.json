@@ -33,6 +33,7 @@
     "test:js": "node --test tests/*.test.mjs",
     "test:e2e": "node tests/browser.e2e.mjs",
     "test:e2e:durability": "node tests/durability-multitab.e2e.mjs",
+    "test:e2e:crash": "node tests/crash-recovery.e2e.mjs",
     "build:site": "vite build site --config site/vite.config.mjs",
     "dev:site": "vite site --config site/vite.config.mjs",
     "test": "npm run check:moon && npm run test:moon && npm run build:core && npm run test:js"

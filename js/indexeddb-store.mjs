@@ -62,6 +62,7 @@ export class IndexedDbBpmsStore {
     this.onVersionChange = onVersionChange;
     this.dbPromise = null;
     this.onBeforeCommit = null;
+    this.onAfterCommit = null;
     this.channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null;
     this.channel?.unref?.();
   }
@@ -670,6 +671,9 @@ export class IndexedDbBpmsStore {
     }
 
     await done;
+    if (typeof this.onAfterCommit === "function") {
+      await this.onAfterCommit({ instanceId, commandId, expectedRevision, nextInstance });
+    }
     this.notify("instance-updated", { instanceId, revision: nextInstance.revision });
     return { ok: true, replayed: false, response: structuredClone(response) };
   }

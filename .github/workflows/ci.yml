@@ -63,6 +63,7 @@ jobs:
         run: |
           npm run test:e2e
           npm run test:e2e:durability
+          npm run test:e2e:crash
 
       - name: Verify clean-environment npm pack consumer
         run: npm run verify:consumer
