@@ -789,7 +789,18 @@ export function buildLegacyArchiveExport(entries, exportedAtMs = Date.now()) {
   return out;
 }
 
-function createInvalidBackupInspection(errors, { format = null, warnings = [], duplicates = [], conflicts = [], missingReferences = [], definitionDiagnostics = [] } = {}) {
+function createInvalidBackupInspection(
+  errors,
+  {
+    format = null,
+    warnings = [],
+    duplicates = [],
+    conflicts = [],
+    missingReferences = [],
+    definitionDiagnostics = [],
+    versionCollisions = [],
+  } = {},
+) {
   return {
     ok: false,
     format,
@@ -802,6 +813,7 @@ function createInvalidBackupInspection(errors, { format = null, warnings = [], d
     conflicts,
     missingReferences,
     definitionDiagnostics,
+    versionCollisions,
     plan: null,
   };
 }
@@ -1264,6 +1276,7 @@ export async function inspectBackupBundle(
   const conflicts = [];
   const missingReferences = [];
   const definitionDiagnostics = [];
+  const versionCollisions = [];
 
   if (!isPlainObject(rawBundle)) {
     return createInvalidBackupInspection(["Backup payload must be a JSON object"]);
@@ -1539,22 +1552,272 @@ export async function inspectBackupBundle(
     }
   }
   if (errors.length > 0) {
-    return {
-      ok: false,
+    return createInvalidBackupInspection(errors, {
       format: bundle.format,
-      errors,
       warnings,
-      counts: createEmptyCounts(),
-      legacyArchiveCounts: createEmptyCounts(),
-      unchangedCount: 0,
       duplicates,
       conflicts,
       missingReferences,
       definitionDiagnostics,
-      plan: null,
-    };
+      versionCollisions,
+    });
   }
   classification.activeRecords.definitions = validatedActiveDefinitions;
+
+  // Detect cross-DB same (processId, version) coexistence with distinct definitionVersionId
+  const existingDefs = currentSnapshot?.definitions ?? [];
+  const seenVersionCollisionKeys = new Set();
+  for (const incomingDef of validatedActiveDefinitions) {
+    if (
+      typeof incomingDef.processId !== "string" ||
+      incomingDef.processId.length === 0 ||
+      !Number.isSafeInteger(incomingDef.version) ||
+      incomingDef.version < 1
+    ) {
+      continue;
+    }
+    const incomingDigest =
+      digestByDefId.get(incomingDef.definitionVersionId) ?? incomingDef.digest ?? incomingDef.xmlDigest ?? "";
+    for (const existingDef of existingDefs) {
+      if (
+        typeof existingDef?.definitionVersionId === "string" &&
+        existingDef.definitionVersionId.length > 0 &&
+        existingDef?.processId === incomingDef.processId &&
+        existingDef?.version === incomingDef.version &&
+        existingDef.definitionVersionId !== incomingDef.definitionVersionId
+      ) {
+        const key = `existing::${incomingDef.definitionVersionId}::${existingDef.definitionVersionId}`;
+        if (!seenVersionCollisionKeys.has(key)) {
+          seenVersionCollisionKeys.add(key);
+          versionCollisions.push({
+            processId: incomingDef.processId,
+            version: incomingDef.version,
+            incomingDefinitionVersionId: incomingDef.definitionVersionId,
+            existingDefinitionVersionId: existingDef.definitionVersionId,
+            incomingDigest,
+            existingDigest: existingDef.digest ?? existingDef.xmlDigest ?? "",
+            scope: "existing-vs-incoming",
+          });
+          warnings.push(
+            `Process "${incomingDef.processId}" v${incomingDef.version} coexists across DBs (${incomingDef.definitionVersionId} vs ${existingDef.definitionVersionId}); both are preserved by full definitionVersionId`,
+          );
+        }
+      }
+    }
+  }
+  for (let i = 0; i < validatedActiveDefinitions.length; i += 1) {
+    const a = validatedActiveDefinitions[i];
+    if (
+      typeof a.processId !== "string" ||
+      a.processId.length === 0 ||
+      !Number.isSafeInteger(a.version) ||
+      a.version < 1
+    ) {
+      continue;
+    }
+    for (let j = i + 1; j < validatedActiveDefinitions.length; j += 1) {
+      const b = validatedActiveDefinitions[j];
+      if (
+        b.processId === a.processId &&
+        b.version === a.version &&
+        b.definitionVersionId !== a.definitionVersionId
+      ) {
+        const [firstDef, secondDef] =
+          a.definitionVersionId < b.definitionVersionId ? [a, b] : [b, a];
+        const key = `bundle::${firstDef.definitionVersionId}::${secondDef.definitionVersionId}`;
+        if (!seenVersionCollisionKeys.has(key)) {
+          seenVersionCollisionKeys.add(key);
+          versionCollisions.push({
+            processId: firstDef.processId,
+            version: firstDef.version,
+            incomingDefinitionVersionId: firstDef.definitionVersionId,
+            existingDefinitionVersionId: secondDef.definitionVersionId,
+            incomingDigest:
+              digestByDefId.get(firstDef.definitionVersionId) ?? firstDef.digest ?? firstDef.xmlDigest ?? "",
+            existingDigest:
+              digestByDefId.get(secondDef.definitionVersionId) ?? secondDef.digest ?? secondDef.xmlDigest ?? "",
+            scope: "within-bundle",
+          });
+          warnings.push(
+            `Backup contains multiple distinct definitions for "${firstDef.processId}" v${firstDef.version} (${firstDef.definitionVersionId} vs ${secondDef.definitionVersionId}); both are preserved by full definitionVersionId`,
+          );
+        }
+      }
+    }
+  }
+
+  versionCollisions.sort(
+    (a, b) =>
+      a.scope.localeCompare(b.scope) ||
+      a.processId.localeCompare(b.processId) ||
+      a.version - b.version ||
+      a.incomingDefinitionVersionId.localeCompare(b.incomingDefinitionVersionId) ||
+      a.existingDefinitionVersionId.localeCompare(b.existingDefinitionVersionId),
+  );
+
+  // P1 conflict-unit integrity for definitions:
+  // Refuse attaching incoming instances to a semantically conflicting existing definitionVersionId
+  // under keep-existing, and refuse overwriting a pinned existing definitionVersionId with different
+  // content under overwrite.
+  const existingDefById = new Map(existingDefs.map((d) => [d.definitionVersionId, d]));
+  const existingInstancesByDefId = new Map();
+  for (const inst of currentSnapshot?.instances ?? []) {
+    if (typeof inst?.definition_version_id === "string") {
+      const list = existingInstancesByDefId.get(inst.definition_version_id) ?? [];
+      list.push(inst.instance_id);
+      existingInstancesByDefId.set(inst.definition_version_id, list);
+    }
+  }
+  const incomingInstancesByDefId = new Map();
+  for (const inst of classification.activeRecords.instances) {
+    if (typeof inst?.definition_version_id === "string") {
+      const list = incomingInstancesByDefId.get(inst.definition_version_id) ?? [];
+      list.push(inst.instance_id);
+      incomingInstancesByDefId.set(inst.definition_version_id, list);
+    }
+  }
+  for (const incomingDef of validatedActiveDefinitions) {
+    const existingDef = existingDefById.get(incomingDef.definitionVersionId);
+    if (!existingDef) continue;
+    const semanticDiff =
+      existingDef.xml !== incomingDef.xml ||
+      existingDef.processId !== incomingDef.processId ||
+      (Number.isSafeInteger(existingDef.version) &&
+        Number.isSafeInteger(incomingDef.version) &&
+        existingDef.version !== incomingDef.version) ||
+      (existingDef.ir != null &&
+        incomingDef.ir != null &&
+        existingDef.ir.canonical_ir != null &&
+        incomingDef.ir.canonical_ir != null &&
+        canonicalJson(existingDef.ir) !== canonicalJson(incomingDef.ir));
+    if (!semanticDiff) continue;
+    if (conflictPolicy !== "overwrite") {
+      const incomingRefs = incomingInstancesByDefId.get(incomingDef.definitionVersionId) ?? [];
+      if (incomingRefs.length > 0) {
+        const reason = `Definition "${incomingDef.definitionVersionId}" conflicts with existing content while backup attaches ${incomingRefs.length} incoming instance(s) under keep-existing`;
+        definitionDiagnostics.push({
+          definitionVersionId: incomingDef.definitionVersionId,
+          element_id: incomingDef.processId ?? "",
+          code: "definition-content-conflict",
+          reason,
+        });
+        errors.push(reason);
+      }
+    } else {
+      const existingRefs = existingInstancesByDefId.get(incomingDef.definitionVersionId) ?? [];
+      if (existingRefs.length > 0) {
+        const reason = `Definition "${incomingDef.definitionVersionId}" has ${existingRefs.length} pinned existing instance(s); refusing overwrite with different content`;
+        definitionDiagnostics.push({
+          definitionVersionId: incomingDef.definitionVersionId,
+          element_id: incomingDef.processId ?? "",
+          code: "definition-pinned-overwrite-conflict",
+          reason,
+        });
+        errors.push(reason);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return createInvalidBackupInspection(errors, {
+      format: bundle.format,
+      warnings,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      versionCollisions,
+    });
+  }
+
+  // P1 conflict-unit integrity for instances:
+  // Treat each instance_id together with its workItems, timers, journal, and receipts as an atomic unit
+  // so divergent histories for the same instance_id are never mixed across keep-existing or overwrite.
+  const INSTANCE_SCOPED_STORES = ["instances", "workItems", "timers", "journal", "receipts"];
+  const getInstanceUnitId = (storeName, rec) =>
+    storeName === "receipts"
+      ? typeof rec?.instanceId === "string" && rec.instanceId.length > 0
+        ? rec.instanceId
+        : null
+      : typeof rec?.instance_id === "string" && rec.instance_id.length > 0
+        ? rec.instance_id
+        : null;
+  const normalizeForUnitCompare = (storeName, rec) => {
+    if (
+      storeName === "receipts" &&
+      typeof rec?.instanceId === "string" &&
+      rec.instanceId.length > 0 &&
+      typeof rec?.commandId === "string" &&
+      rec.commandId.length > 0
+    ) {
+      return { ...rec, key: makeReceiptKey(rec.instanceId, rec.commandId) };
+    }
+    return rec;
+  };
+  const collectInstanceUnits = (sourceSnapshot) => {
+    const units = new Map();
+    for (const storeName of INSTANCE_SCOPED_STORES) {
+      for (const rawRec of sourceSnapshot?.[storeName] ?? []) {
+        const instId = getInstanceUnitId(storeName, rawRec);
+        if (!instId) continue;
+        const rec = normalizeForUnitCompare(storeName, rawRec);
+        const id = getRecordPrimaryKey(storeName, rec);
+        if (!id) continue;
+        let unit = units.get(instId);
+        if (!unit) {
+          unit = {
+            instances: new Map(),
+            workItems: new Map(),
+            timers: new Map(),
+            journal: new Map(),
+            receipts: new Map(),
+          };
+          units.set(instId, unit);
+        }
+        unit[storeName].set(id, canonicalJson(rec));
+      }
+    }
+    return units;
+  };
+  const serializeInstanceUnit = (unit) => {
+    const out = {};
+    for (const storeName of INSTANCE_SCOPED_STORES) {
+      out[storeName] = Array.from(unit[storeName].entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    }
+    return canonicalJson(out);
+  };
+
+  const existingUnits = collectInstanceUnits(currentSnapshot);
+  const incomingUnits = collectInstanceUnits(classification.activeRecords);
+  const conflictingInstanceIds = new Set();
+  const replaceInstanceUnitIds = [];
+  for (const [instId, incomingUnit] of incomingUnits.entries()) {
+    const existingUnit = existingUnits.get(instId);
+    if (!existingUnit) continue;
+    if (serializeInstanceUnit(existingUnit) !== serializeInstanceUnit(incomingUnit)) {
+      if (conflictPolicy === "overwrite" && incomingUnit.instances.size === 0 && existingUnit.instances.size > 0) {
+        errors.push(
+          `Backup contains partial/orphan records for existing instance "${instId}" without an instance record; refusing destructive overwrite`,
+        );
+        continue;
+      }
+      conflictingInstanceIds.add(instId);
+      if (conflictPolicy === "overwrite" && incomingUnit.instances.size > 0) {
+        replaceInstanceUnitIds.push(instId);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return createInvalidBackupInspection(errors, {
+      format: bundle.format,
+      warnings,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      versionCollisions,
+    });
+  }
+  replaceInstanceUnitIds.sort();
 
   const activeUpserts = createEmptySnapshot();
   const activeCounts = createEmptyCounts();
@@ -1577,9 +1840,19 @@ export async function inspectBackupBundle(
         if (id) existingById.set(id, rec);
       }
     }
+    const isInstanceScoped = INSTANCE_SCOPED_STORES.includes(storeName);
     for (const incoming of classification.activeRecords[storeName]) {
       const id = getRecordPrimaryKey(storeName, incoming);
       if (!id) continue;
+      const instId = isInstanceScoped ? getInstanceUnitId(storeName, incoming) : null;
+      if (instId && conflictingInstanceIds.has(instId)) {
+        conflicts.push({ store: storeName, id, scope: "instance-unit", instanceId: instId });
+        if (conflictPolicy === "overwrite") {
+          activeUpserts[storeName].push(incoming);
+          activeCounts[storeName] += 1;
+        }
+        continue;
+      }
       if (existingById.has(id)) {
         const existing = existingById.get(id);
         if (canonicalJson(existing) === canonicalJson(incoming)) {
@@ -1643,10 +1916,12 @@ export async function inspectBackupBundle(
     conflicts,
     missingReferences,
     definitionDiagnostics,
+    versionCollisions,
     plan: {
       activeUpserts,
       archiveEntries,
       definitionVersionSeq: definitionVersionSeqPlan,
+      replaceInstanceUnitIds,
       quarantinedDefIds: [...classification.quarantinedDefIds],
       quarantinedInstanceIds: [...classification.quarantinedInstanceIds],
     },
@@ -2113,8 +2388,32 @@ export class MemoryBpmsStore {
         continue;
       }
 
-      const { activeUpserts, archiveEntries, definitionVersionSeq = [] } = inspection.plan;
+      const {
+        activeUpserts,
+        archiveEntries,
+        definitionVersionSeq = [],
+        replaceInstanceUnitIds = [],
+      } = inspection.plan;
       const nowMs = Date.now();
+
+      if (replaceInstanceUnitIds.length > 0) {
+        const replaceSet = new Set(replaceInstanceUnitIds);
+        for (const instId of replaceSet) {
+          this.instances.delete(instId);
+        }
+        for (const [key, item] of this.workItems.entries()) {
+          if (replaceSet.has(item.instance_id)) this.workItems.delete(key);
+        }
+        for (const [key, tmr] of this.timers.entries()) {
+          if (replaceSet.has(tmr.instance_id)) this.timers.delete(key);
+        }
+        for (const [key, j] of this.journal.entries()) {
+          if (replaceSet.has(j.instance_id)) this.journal.delete(key);
+        }
+        for (const [key, r] of this.receipts.entries()) {
+          if (replaceSet.has(r.instanceId)) this.receipts.delete(key);
+        }
+      }
 
       for (const def of activeUpserts.definitions) {
         this.definitions.set(def.definitionVersionId, structuredClone(def));
