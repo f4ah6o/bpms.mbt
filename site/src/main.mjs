@@ -1039,7 +1039,9 @@ async function openRestorePreview(bundle) {
     state.pendingRestoreBundle = null;
     confirmBtn.disabled = true;
     const diags = Array.isArray(inspection.definitionDiagnostics) ? inspection.definitionDiagnostics : [];
-    const receiptDiags = Array.isArray(inspection.receiptDiagnostics) ? inspection.receiptDiagnostics : [];
+    const receiptDiags = (Array.isArray(inspection.receiptDiagnostics) ? inspection.receiptDiagnostics : []).filter(
+      (d) => d && typeof d === "object",
+    );
     const missingParentRefs = (Array.isArray(inspection.missingReferences) ? inspection.missingReferences : []).filter(
       (m) => m && typeof m.code === "string" && typeof m.reason === "string",
     );
@@ -1058,7 +1060,7 @@ async function openRestorePreview(bundle) {
       ),
       ...receiptDiags.map(
         (d) =>
-          `<li><code>${escapeHtml(d.store || "receipts")}</code> / <code>${escapeHtml(d.instanceId || "-")}</code> / <code>${escapeHtml(d.commandId || "-")}</code> / <code>${escapeHtml(d.field || "-")}</code> [${escapeHtml(d.code)}]: ${escapeHtml(d.reason)}</li>`,
+          `<li><code>${escapeHtml(d.store || "receipts")}</code> / <code>${escapeHtml(d.instanceId || "-")}</code> / <code>${escapeHtml(d.commandId || "-")}</code> / <code>${escapeHtml(d.field || "-")}</code> [${escapeHtml(d.code || "-")}]: ${escapeHtml(d.reason)}</li>`,
       ),
       ...missingParentRefs.map(
         (m) =>

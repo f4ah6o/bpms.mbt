@@ -723,4 +723,243 @@ describe("Round 7: Saved receipt response and execution history integrity", () =
       await dstEnv.cleanup();
     }
   });
+
+  it("preserves backward compatibility for minimal legacy receipts and store-direct custom responses", async () => {
+    // 1. Minimal legacy receipt omitting definition_version_id: { instance: { instance_id, revision }, transitions: [] }
+    const legacyStore = new MemoryBpmsStore();
+    const legacyHash = await hashCommandPayload({ op: "legacy", id: 1 });
+    const legacyPlan = {
+      instanceId: "inst-legacy",
+      commandId: "cmd-legacy",
+      payloadHash: legacyHash,
+      expectedRevision: 0,
+      nextInstance: {
+        instance_id: "inst-legacy",
+        definition_version_id: "proc@v1-00000000",
+        revision: 1,
+        work_items: [],
+        timers: [],
+      },
+      response: {
+        instance: { instance_id: "inst-legacy", revision: 1 },
+        transitions: [],
+      },
+    };
+    const committedLegacy = await legacyStore.commitPlan(legacyPlan);
+    assert.equal(committedLegacy.ok, true);
+    const legacyBackup = await legacyStore.exportBackup();
+
+    const dstLegacy = new MemoryBpmsStore();
+    const legacyInspect = await dstLegacy.inspectBackup(legacyBackup);
+    assert.equal(legacyInspect.ok, true, "Minimal legacy receipt omitting definition_version_id must pass");
+    await dstLegacy.importBackup(legacyBackup);
+    const legacyReplay = await dstLegacy.commitPlan(legacyPlan);
+    assert.equal(legacyReplay.ok, true);
+    assert.equal(legacyReplay.replayed, true);
+    assert.equal(legacyReplay.response.instance.revision, 1);
+
+    // 2. Store-direct custom response (no instance, no transitions)
+    const customStore = new MemoryBpmsStore();
+    const customHash = await hashCommandPayload({ op: "custom", id: 1 });
+    const customPlan = {
+      instanceId: "inst-custom",
+      commandId: "cmd-custom",
+      payloadHash: customHash,
+      expectedRevision: 0,
+      nextInstance: {
+        instance_id: "inst-custom",
+        definition_version_id: "proc@v1-11111111",
+        revision: 1,
+        work_items: [],
+        timers: [],
+      },
+      response: { ok: true, customTag: "store-direct-ok" },
+    };
+    assert.equal((await customStore.commitPlan(customPlan)).ok, true);
+    const customBackup = await customStore.exportBackup();
+
+    const dstCustom = new MemoryBpmsStore();
+    assert.equal((await dstCustom.inspectBackup(customBackup)).ok, true);
+    await dstCustom.importBackup(customBackup);
+    const customReplay = await dstCustom.commitPlan(customPlan);
+    assert.equal(customReplay.ok, true);
+    assert.equal(customReplay.replayed, true);
+    assert.equal(customReplay.response.customTag, "store-direct-ok");
+
+    // Store-direct custom response with contradicting or invalid top-level instanceId/commandId must be rejected
+    for (const [field, badVal] of [
+      ["instanceId", "inst-other"],
+      ["instanceId", ""],
+      ["instanceId", 123],
+      ["commandId", "cmd-other"],
+      ["commandId", ""],
+      ["commandId", null],
+    ]) {
+      const badCustom = structuredClone(customBackup);
+      badCustom.receipts[0].response[field] = badVal;
+      const check = await new MemoryBpmsStore().inspectBackup(badCustom);
+      assert.equal(check.ok, false, `Store-direct response with ${field}=${JSON.stringify(badVal)} must fail`);
+      assert.ok(
+        check.receiptDiagnostics.some((d) => d.field === `response.${field}`),
+        `Expected diagnostic on response.${field}`,
+      );
+    }
+  });
+
+  it("enforces orphan-receipt-conflict > receipt-response-conflict, keep-existing unit atomicity, and tickDueTimers conflict refusal", async () => {
+    // 1. Priority: orphan-receipt-conflict takes precedence over receipt-response-conflict in both Memory & IndexedDB
+    for (const kind of ["memory", "indexeddb"]) {
+      const env = await createStore(kind, `r7_orphan_priority_${kind}`);
+      try {
+        const fx = await createTwoInstanceRuntimeFixtures(env.store);
+        const rec = await env.store.getReceipt("inst-alpha", "cmd-alpha-start");
+        assert.ok(rec);
+        rec.response.instance.instance_id = "inst-other";
+        rec.response.instance.revision = 999;
+
+        if (kind === "memory") {
+          env.store.receipts.set(rec.key, structuredClone(rec));
+          env.store.instances.delete("inst-alpha");
+        } else {
+          const db = await env.store.open();
+          const tx = db.transaction(["receipts", "instances"], "readwrite");
+          tx.objectStore("receipts").put(structuredClone(rec));
+          tx.objectStore("instances").delete("inst-alpha");
+          await new Promise((res, rej) => {
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+          });
+        }
+
+        const before = await snapshotAllStores(env.store);
+        const rtRes = await fx.runtime.startInstance({
+          definitionVersionId: fx.batchDefId,
+          instanceId: "inst-alpha",
+          commandId: "cmd-alpha-start",
+          actor: "patron-alpha",
+          variables: { secretPatronEmail: "secret-alpha@example.invalid", tag: "alpha" },
+        });
+        assert.equal(rtRes.ok, false);
+        assert.equal(rtRes.error_code, "orphan-receipt-conflict");
+
+        const commitRes = await env.store.commitPlan({
+          instanceId: "inst-alpha",
+          commandId: "cmd-alpha-start",
+          payloadHash: rec.payloadHash,
+          expectedRevision: 0,
+          nextInstance: {
+            instance_id: "inst-alpha",
+            definition_version_id: fx.batchDefId,
+            revision: 1,
+            work_items: [],
+            timers: [],
+          },
+          response: { instance: { instance_id: "inst-alpha", revision: 1 } },
+        });
+        assert.equal(commitRes.ok, false);
+        assert.equal(commitRes.error_code, "orphan-receipt-conflict");
+        assert.deepEqual(await snapshotAllStores(env.store), before);
+      } finally {
+        await env.cleanup();
+      }
+    }
+
+    // 2. keep-existing conflict-unit atomicity: backup's rev-7 receipts are never mixed onto existing rev-1 instance
+    const src = new MemoryBpmsStore();
+    await createTwoInstanceRuntimeFixtures(src);
+    const fullBackup = await src.exportBackup();
+
+    const dst = new MemoryBpmsStore();
+    const dstRt = new BpmsRuntime({ store: dst, clock: () => 1_962_000_000_000 });
+    const existingDep = await dstRt.deployDefinition({ xml: LIBRARY_RETURN_XML, label: "Existing Return" });
+    assert.equal(existingDep.ok, true);
+    const existingStart = await dstRt.startInstance({
+      definitionVersionId: existingDep.definition.definitionVersionId,
+      instanceId: "inst-alpha",
+      commandId: "cmd-existing-alpha",
+      actor: "existing-user",
+    });
+    assert.equal(existingStart.ok, true);
+
+    const impKeep = await dst.importBackup(fullBackup, { conflictPolicy: "keep-existing" });
+    assert.equal(impKeep.instances, 1, "Only non-conflicting inst-beta should be imported under keep-existing");
+    assert.equal((await dst.getInstance("inst-alpha")).revision, 1);
+    assert.equal(
+      await dst.getReceipt("inst-alpha", "cmd-alpha-start"),
+      null,
+      "Backup receipts for skipped inst-alpha must not be attached to existing rev-1 instance",
+    );
+
+    // 3. tickDueTimers refuses to double-fire or mutate when a pending timer already has a corrupted receipt
+    const timerStore = new MemoryBpmsStore();
+    let timerClock = 1_963_000_000_000;
+    const timerRt = new BpmsRuntime({ store: timerStore, clock: () => timerClock });
+    const batchDep = await timerRt.deployDefinition({ xml: LIBRARY_BATCH_RESERVATION_XML, label: "Timer Batch" });
+    const st = await timerRt.startInstance({
+      definitionVersionId: batchDep.definition.definitionVersionId,
+      instanceId: "inst-timer-corrupt",
+      commandId: "cmd-t-start",
+      actor: "patron",
+    });
+    const subAct = st.instance.work_items[0].activation_id;
+    const sub = await timerRt.completeWorkItem({
+      instanceId: "inst-timer-corrupt",
+      activationId: subAct,
+      actor: "patron",
+      actorRole: "patron",
+      input: { patronCardNo: "C-1", bookTitle: "B", pickupBranch: "中央館" },
+      commandId: "cmd-t-sub",
+    });
+    const rev = await timerRt.completeWorkItem({
+      instanceId: "inst-timer-corrupt",
+      activationId: sub.instance.work_items.find((w) => w.status === "open").activation_id,
+      actor: "counter",
+      actorRole: "library.counter",
+      input: { reviewDecision: "accept", revisionReason: "" },
+      commandId: "cmd-t-rev",
+    });
+    const uAct = rev.instance.work_items.find((w) => w.node_id === "reserveUpperVolume").activation_id;
+    const lAct = rev.instance.work_items.find((w) => w.node_id === "reserveLowerVolume").activation_id;
+    await timerRt.completeWorkItem({
+      instanceId: "inst-timer-corrupt",
+      activationId: uAct,
+      actor: "upper",
+      actorRole: "library.upper",
+      input: { upperVolumeReady: true, upperShelfCode: "U-1", upperNote: "" },
+      commandId: "cmd-t-upper",
+    });
+    const lowerDone = await timerRt.completeWorkItem({
+      instanceId: "inst-timer-corrupt",
+      activationId: lAct,
+      actor: "lower",
+      actorRole: "library.lower",
+      input: { lowerVolumeReady: true, lowerShelfCode: "L-1", lowerNote: "" },
+      commandId: "cmd-t-lower",
+    });
+    const pendingTimer = lowerDone.instance.timers[0];
+    const timerCmdId = `timer:${pendingTimer.step_key}`;
+    const timerHash = await hashCommandPayload({
+      op: "fire_timer",
+      timerId: pendingTimer.timer_id,
+      stepKey: pendingTimer.step_key,
+    });
+    const timerReceiptKey = makeReceiptKey("inst-timer-corrupt", timerCmdId);
+    timerStore.receipts.set(timerReceiptKey, {
+      key: timerReceiptKey,
+      instanceId: "inst-timer-corrupt",
+      commandId: timerCmdId,
+      payloadHash: timerHash,
+      hashVersion: "sha256-v1",
+      state: "completed",
+      response: {}, // stripped response.instance
+    });
+
+    const beforeTick = await snapshotAllStores(timerStore);
+    timerClock += 15_000;
+    const tickRes = await timerRt.tickDueTimers();
+    assert.equal(tickRes.fired.length, 0, "Corrupted timer receipt must not fire or double-execute");
+    assert.equal(tickRes.conflicts?.length, 1);
+    assert.equal(tickRes.conflicts[0].error_code, "receipt-response-conflict");
+    assert.deepEqual(await snapshotAllStores(timerStore), beforeTick);
+  });
 });

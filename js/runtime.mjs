@@ -734,16 +734,45 @@ export class BpmsRuntime {
     const observedTimeMs = this.clock();
     const dueTimers = await this.store.listPendingTimers(observedTimeMs);
     const fired = [];
+    const conflicts = [];
     for (const timer of dueTimers) {
-      const inst = await this.store.getInstance(timer.instance_id);
-      if (!inst) continue;
-      const def = await this.store.getDefinition(inst.definition_version_id);
-      if (!def) continue;
-
       const commandId = `timer:${timer.step_key}`;
       const timerPayload = { op: "fire_timer", timerId: timer.timer_id, stepKey: timer.step_key };
       const payloadHash = await hashCommandPayload(timerPayload);
       const legacyPayloadHash = hashPayload(timerPayload);
+      const {
+        receipt: existingReceipt,
+        instance: existingInstForReplay,
+        journal: existingJournalForReplay,
+      } = await readReceiptWithContext(this.store, timer.instance_id, commandId);
+      if (existingReceipt) {
+        const replayCheck = resolveExistingReceiptReplay(
+          timer.instance_id,
+          commandId,
+          existingReceipt,
+          existingInstForReplay,
+          existingJournalForReplay,
+          payloadHash,
+          legacyPayloadHash,
+        );
+        if (!replayCheck.ok) {
+          conflicts.push({
+            instanceId: timer.instance_id,
+            timerId: timer.timer_id,
+            commandId,
+            error_code: replayCheck.error_code,
+            error_message: replayCheck.error_message,
+            diagnostics: replayCheck.diagnostics ?? [],
+          });
+        }
+        continue;
+      }
+
+      const inst = existingInstForReplay ?? (await this.store.getInstance(timer.instance_id));
+      if (!inst) continue;
+      const def = await this.store.getDefinition(inst.definition_version_id);
+      if (!def) continue;
+
       const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
       const conditions = evaluateXorConditions(def.xml, inst.variables ?? {}, selectedFlows, def.ir);
       const plan = invokeKernel({
@@ -770,11 +799,20 @@ export class BpmsRuntime {
         journalEntry: plan.journal_entry,
         response,
       });
-      if (commit.ok && !commit.replayed) {
+      if (!commit.ok && commit.error_code && commit.error_code !== "revision-conflict") {
+        conflicts.push({
+          instanceId: timer.instance_id,
+          timerId: timer.timer_id,
+          commandId,
+          error_code: commit.error_code,
+          error_message: commit.error_message,
+          diagnostics: commit.diagnostics ?? [],
+        });
+      } else if (commit.ok && !commit.replayed) {
         fired.push({ instanceId: timer.instance_id, timerId: timer.timer_id, stepKey: timer.step_key });
       }
     }
-    return { observedTimeMs, fired };
+    return conflicts.length > 0 ? { observedTimeMs, fired, conflicts } : { observedTimeMs, fired };
   }
 
   renderDiagramSvg(xml) {

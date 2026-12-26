@@ -898,27 +898,35 @@ export function validateReceiptResponseConsistency(
       return { ok: false, diagnostics };
     }
     // Store-direct custom response (without `instance` or `transitions`): validate explicit IDs if present
-    if (
-      typeof response.instanceId === "string" &&
-      response.instanceId.length > 0 &&
-      response.instanceId !== receiptInstanceId
-    ) {
-      pushDiag(
-        "receipt-response-instance-mismatch",
-        "response.instanceId",
-        `Receipt response.instanceId "${response.instanceId}" does not match receipt instance "${receiptInstanceId}"`,
-      );
+    if (Object.hasOwn(response, "instanceId")) {
+      if (typeof response.instanceId !== "string" || response.instanceId.length === 0) {
+        pushDiag(
+          "receipt-response-instance-invalid",
+          "response.instanceId",
+          `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has invalid response.instanceId`,
+        );
+      } else if (response.instanceId !== receiptInstanceId) {
+        pushDiag(
+          "receipt-response-instance-mismatch",
+          "response.instanceId",
+          `Receipt response.instanceId "${response.instanceId}" does not match receipt instance "${receiptInstanceId}"`,
+        );
+      }
     }
-    if (
-      typeof response.commandId === "string" &&
-      response.commandId.length > 0 &&
-      response.commandId !== receiptCommandId
-    ) {
-      pushDiag(
-        "receipt-response-command-mismatch",
-        "response.commandId",
-        `Receipt response.commandId "${response.commandId}" does not match receipt command "${receiptCommandId}"`,
-      );
+    if (Object.hasOwn(response, "commandId")) {
+      if (typeof response.commandId !== "string" || response.commandId.length === 0) {
+        pushDiag(
+          "receipt-response-command-invalid",
+          "response.commandId",
+          `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has invalid response.commandId`,
+        );
+      } else if (response.commandId !== receiptCommandId) {
+        pushDiag(
+          "receipt-response-command-mismatch",
+          "response.commandId",
+          `Receipt response.commandId "${response.commandId}" does not match receipt command "${receiptCommandId}"`,
+        );
+      }
     }
     return { ok: diagnostics.length === 0, diagnostics };
   }
@@ -1006,7 +1014,8 @@ export function validateReceiptResponseConsistency(
         "response.instance.revision",
         `Receipt response.instance.revision (${respInst.revision}) exceeds parent instance revision (${parentRev})`,
       );
-    } else if (Array.isArray(journalEntries) && journalEntries.length > 0 && receiptCommandId.length > 0) {
+    }
+    if (Array.isArray(journalEntries) && journalEntries.length > 0 && receiptCommandId.length > 0) {
       const matchingJournal = journalEntries.filter(
         (j) =>
           isPlainObject(j) &&
