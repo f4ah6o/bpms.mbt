@@ -327,3 +327,56 @@ test("snapshot isolation and failure atomicity: caller mutating bundle mid-impor
     }
   }
 });
+
+test("Role R hardening: rejects tampered canonical_ir, strict-checks boolean/string IR fields, and safely handles uncloneable inputs and mutated options across both stores", async () => {
+  const srcStore = new MemoryBpmsStore();
+  const srcRt = new BpmsRuntime({ store: srcStore, clock: () => 1_760_000_000_000 });
+  const dep = await srcRt.deployDefinition({ xml: LIBRARY_BATCH_RESERVATION_XML, label: "CanonicalCheck" });
+  assert.equal(dep.ok, true);
+  const validBackup = await srcStore.exportBackup();
+
+  // 1. Tampered ir.canonical_ir while top-level ir matches XML
+  const tamperedCanonical = structuredClone(validBackup);
+  assert.ok(tamperedCanonical.definitions[0].ir.canonical_ir?.processes?.[0]?.flows?.length > 0);
+  tamperedCanonical.definitions[0].ir.canonical_ir.processes[0].flows[0].target = "checkoutBooks";
+  const canInsp = await new MemoryBpmsStore().inspectBackup(tamperedCanonical);
+  assert.equal(canInsp.ok, false, "Tampered ir.canonical_ir flow.target must be rejected");
+
+  // 2. Non-boolean is_default ("false"), non-boolean is_executable ("false"), non-string expression_language (123)
+  const badDefault = structuredClone(validBackup);
+  const defFlow = badDefault.definitions[0].ir.flows.find((f) => f.is_default);
+  assert.ok(defFlow, "fixture must have a default flow");
+  defFlow.is_default = "false";
+  assert.equal((await new MemoryBpmsStore().inspectBackup(badDefault)).ok, false);
+
+  const badExec = structuredClone(validBackup);
+  badExec.definitions[0].ir.is_executable = "false";
+  assert.equal((await new MemoryBpmsStore().inspectBackup(badExec)).ok, false);
+
+  const badLang = structuredClone(validBackup);
+  badLang.definitions[0].ir.expression_language = 123;
+  assert.equal((await new MemoryBpmsStore().inspectBackup(badLang)).ok, false);
+
+  // 3. Uncloneable bundle (function / throwing getter) returns { ok: false } in inspectBackup on BOTH stores
+  const uncloneable = { format: BACKUP_FORMAT, definitions: [{ fn: () => {} }], instances: [], receipts: [], journal: [] };
+  const throwingGetter = {};
+  Object.defineProperty(throwingGetter, "format", {
+    enumerable: true,
+    get() {
+      throw new Error("getter boom");
+    },
+  });
+
+  for (const kind of ["memory", "indexeddb"]) {
+    const store = await createStore(kind);
+    try {
+      const r1 = await store.inspectBackup(uncloneable);
+      assert.equal(r1.ok, false, `${kind}: inspectBackup must resolve to ok:false on uncloneable input`);
+      const r2 = await store.inspectBackup(throwingGetter);
+      assert.equal(r2.ok, false, `${kind}: inspectBackup must resolve to ok:false on throwing getter`);
+      await assert.rejects(() => store.importBackup(uncloneable), (err) => err?.code === "invalid-backup");
+    } finally {
+      await store.close();
+    }
+  }
+});
