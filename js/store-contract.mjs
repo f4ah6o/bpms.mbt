@@ -1129,7 +1129,15 @@ export function validateDefinitionIrAgainstXml(def, actualDigest) {
       ? inspected.canonicalIr.expression_language.trim()
       : "";
   if (storedIr.expression_language !== undefined) {
-    if (
+    if (storedIr.expression_language === null) {
+      if (expectedDocLang !== "") {
+        pushDiag(
+          "ir-expression-language-mismatch",
+          expectedIr.process_id ?? "",
+          `Definition "${defId}" ir.expression_language is null but XML specifies expressionLanguage "${expectedDocLang}"`,
+        );
+      }
+    } else if (
       typeof storedIr.expression_language !== "string" ||
       storedIr.expression_language.trim() !== expectedDocLang
     ) {
@@ -1164,7 +1172,15 @@ export function validateDefinitionIrAgainstXml(def, actualDigest) {
         );
       }
       if (can.expression_language !== undefined) {
-        if (
+        if (can.expression_language === null) {
+          if (expectedDocLang !== "") {
+            pushDiag(
+              "ir-expression-language-mismatch",
+              expectedIr.process_id ?? "",
+              `Definition "${defId}" ir.canonical_ir.expression_language is null but XML specifies expressionLanguage "${expectedDocLang}"`,
+            );
+          }
+        } else if (
           typeof can.expression_language !== "string" ||
           can.expression_language.trim() !== expectedDocLang
         ) {
@@ -1213,7 +1229,11 @@ export function validateDefinitionIrAgainstXml(def, actualDigest) {
   if (
     expectedDocLang.length > 0 &&
     normalizedDef.ir.expression_language === undefined &&
-    !(isPlainObject(normalizedDef.ir.canonical_ir) && normalizedDef.ir.canonical_ir.expression_language !== undefined)
+    !(
+      isPlainObject(normalizedDef.ir.canonical_ir) &&
+      typeof normalizedDef.ir.canonical_ir.expression_language === "string" &&
+      normalizedDef.ir.canonical_ir.expression_language.trim().length > 0
+    )
   ) {
     normalizedDef.ir.expression_language = expectedDocLang;
   }
