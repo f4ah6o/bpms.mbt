@@ -665,6 +665,29 @@ export class IndexedDbBpmsStore {
     return matchesReceiptIdentity(rec, instanceId, commandId) ? rec : null;
   }
 
+  async getReceiptWithInstance(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return { receipt: null, instance: null };
+    }
+    const db = await this.open();
+    const tx = db.transaction(["receipts", "instances"], "readonly");
+    const done = txDone(tx);
+    const [rawReceipt, inst] = await Promise.all([
+      reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId))),
+      reqPromise(tx.objectStore("instances").get(instanceId)),
+    ]);
+    await done;
+    return {
+      receipt: matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null,
+      instance: inst ?? null,
+    };
+  }
+
   async getJournal(instanceId) {
     const db = await this.open();
     const tx = db.transaction(["journal"], "readonly");
@@ -718,6 +741,7 @@ export class IndexedDbBpmsStore {
           error_message: `Command ID ${commandId} reused with different payload`,
         };
       }
+      done.catch(() => {});
       const currentForReplay = await reqPromise(instStore.get(instanceId));
       await done;
       if (!currentForReplay) {

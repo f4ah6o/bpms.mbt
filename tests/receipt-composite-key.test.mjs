@@ -295,7 +295,24 @@ test("Legacy backup import handles both legacy-keyed receipts and keyless receip
       format: BACKUP_FORMAT,
       exportedAtMs: 1_760_000_002_000,
       definitions: [dep.definition],
-      instances: [],
+      instances: [
+        {
+          instance_id: "a::b",
+          definition_version_id: dep.definition.definitionVersionId,
+          revision: 1,
+          status: "waiting",
+          work_items: [],
+          timers: [],
+        },
+        {
+          instance_id: "a",
+          definition_version_id: dep.definition.definitionVersionId,
+          revision: 1,
+          status: "waiting",
+          work_items: [],
+          timers: [],
+        },
+      ],
       journal: [],
       receipts: [
         {

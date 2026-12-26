@@ -2103,6 +2103,30 @@ export class MemoryBpmsStore {
     return null;
   }
 
+  async getReceiptWithInstance(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return { receipt: null, instance: null };
+    }
+    const key = makeReceiptKey(instanceId, commandId);
+    const rec = this.receipts.get(key);
+    const legacyRec = this.receipts.get(`${instanceId}::${commandId}`);
+    const matchedReceipt = matchesReceiptIdentity(rec, instanceId, commandId)
+      ? rec
+      : matchesReceiptIdentity(legacyRec, instanceId, commandId)
+        ? legacyRec
+        : null;
+    const inst = this.instances.get(instanceId) ?? null;
+    return {
+      receipt: matchedReceipt ? structuredClone(matchedReceipt) : null,
+      instance: inst ? structuredClone(inst) : null,
+    };
+  }
+
   async migrateReceiptKeys() {
     const plan = planReceiptKeyMigration(Array.from(this.receipts.values()));
     if (!plan.ok) {

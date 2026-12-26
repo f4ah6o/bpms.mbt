@@ -214,36 +214,38 @@ describe("Round 6: Backup orphan child-record rejection and receipt-instance con
     const fullBackup = await src.exportBackup();
 
     const orphanVariants = [
-      {
-        name: "receipt-only (waiting)",
-        expectedStore: "receipts",
-        expectedInstId: "inst-waiting",
-        mutate(b) {
-          b.instances = [];
-          b.journal = [];
-          b.receipts = b.receipts.filter((r) => r.instanceId === "inst-waiting");
+      ...["inst-waiting", "inst-completed", "inst-timer"].flatMap((instId) => [
+        {
+          name: `receipt-only (${instId})`,
+          expectedStore: "receipts",
+          expectedInstId: instId,
+          mutate(b) {
+            b.instances = [];
+            b.journal = [];
+            b.receipts = b.receipts.filter((r) => r.instanceId === instId);
+          },
         },
-      },
-      {
-        name: "journal-only (completed)",
-        expectedStore: "journal",
-        expectedInstId: "inst-completed",
-        mutate(b) {
-          b.instances = [];
-          b.receipts = [];
-          b.journal = b.journal.filter((j) => j.instance_id === "inst-completed");
+        {
+          name: `journal-only (${instId})`,
+          expectedStore: "journal",
+          expectedInstId: instId,
+          mutate(b) {
+            b.instances = [];
+            b.receipts = [];
+            b.journal = b.journal.filter((j) => j.instance_id === instId);
+          },
         },
-      },
-      {
-        name: "receipt+journal both (timer-waiting)",
-        expectedStore: "receipts",
-        expectedInstId: "inst-timer",
-        mutate(b) {
-          b.instances = [];
-          b.receipts = b.receipts.filter((r) => r.instanceId === "inst-timer");
-          b.journal = b.journal.filter((j) => j.instance_id === "inst-timer");
+        {
+          name: `receipt+journal both (${instId})`,
+          expectedStore: "receipts",
+          expectedInstId: instId,
+          mutate(b) {
+            b.instances = [];
+            b.receipts = b.receipts.filter((r) => r.instanceId === instId);
+            b.journal = b.journal.filter((j) => j.instance_id === instId);
+          },
         },
-      },
+      ]),
       {
         name: "workItems-only without parent instance",
         expectedStore: "workItems",
@@ -516,6 +518,82 @@ describe("Round 6: Backup orphan child-record rejection and receipt-instance con
         assert.equal(diffRes.ok, false);
         assert.equal(diffRes.error_code, "command-id-conflict");
         assert.equal(await env.store.getInstance("inst-preexisting-orphan"), null);
+
+        // 4. Pre-existing orphan receipts for claimWorkItem and completeWorkItem must also return orphan-receipt-conflict
+        const claimPayload = {
+          op: "claim",
+          instanceId: "inst-preexisting-orphan",
+          activationId: "act-orphan-1",
+          actor: "counter-1",
+          actorRole: "library.counter",
+        };
+        const claimHash = await hashCommandPayload(claimPayload);
+        const claimKey = makeReceiptKey("inst-preexisting-orphan", "cmd-orphan-claim");
+        const completePayload = {
+          op: "complete",
+          instanceId: "inst-preexisting-orphan",
+          activationId: "act-orphan-1",
+          actor: "counter-1",
+          actorRole: "library.counter",
+          input: { returnChecked: true },
+        };
+        const completeHash = await hashCommandPayload(completePayload);
+        const completeKey = makeReceiptKey("inst-preexisting-orphan", "cmd-orphan-complete");
+        const extraReceipts = [
+          {
+            key: claimKey,
+            instanceId: "inst-preexisting-orphan",
+            commandId: "cmd-orphan-claim",
+            payloadHash: claimHash,
+            hashVersion: "sha256-v1",
+            state: "completed",
+            response: { instance: { instance_id: "inst-preexisting-orphan", revision: 2 } },
+          },
+          {
+            key: completeKey,
+            instanceId: "inst-preexisting-orphan",
+            commandId: "cmd-orphan-complete",
+            payloadHash: completeHash,
+            hashVersion: "sha256-v1",
+            state: "completed",
+            response: { instance: { instance_id: "inst-preexisting-orphan", revision: 3 }, transitions: [] },
+          },
+        ];
+        if (kind === "memory") {
+          for (const rec of extraReceipts) env.store.receipts.set(rec.key, structuredClone(rec));
+        } else {
+          const db = await env.store.open();
+          const tx = db.transaction(["receipts"], "readwrite");
+          for (const rec of extraReceipts) tx.objectStore("receipts").put(structuredClone(rec));
+          await new Promise((res, rej) => {
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+          });
+        }
+
+        const claimRes = await rt.claimWorkItem({
+          instanceId: "inst-preexisting-orphan",
+          activationId: "act-orphan-1",
+          actor: "counter-1",
+          actorRole: "library.counter",
+          commandId: "cmd-orphan-claim",
+        });
+        assert.equal(claimRes.ok, false, `${kind}: claimWorkItem must reject orphan receipt replay`);
+        assert.equal(claimRes.error_code, "orphan-receipt-conflict");
+        assert.ok(await env.store.getReceipt("inst-preexisting-orphan", "cmd-orphan-claim"));
+
+        const completeRes = await rt.completeWorkItem({
+          instanceId: "inst-preexisting-orphan",
+          activationId: "act-orphan-1",
+          actor: "counter-1",
+          actorRole: "library.counter",
+          input: { returnChecked: true },
+          commandId: "cmd-orphan-complete",
+        });
+        assert.equal(completeRes.ok, false, `${kind}: completeWorkItem must reject orphan receipt replay`);
+        assert.equal(completeRes.error_code, "orphan-receipt-conflict");
+        assert.ok(await env.store.getReceipt("inst-preexisting-orphan", "cmd-orphan-complete"));
+        assert.equal(await env.store.getInstance("inst-preexisting-orphan"), null);
       } finally {
         await env.cleanup();
       }
@@ -578,5 +656,74 @@ describe("Round 6: Backup orphan child-record rejection and receipt-instance con
     orphanBundle2.instances = structuredClone(backup.instances);
     await assert.rejects(() => importPromise, (err) => err?.code === "invalid-backup");
     assert.equal((await dst.listInstances()).length, 0);
+
+    // Mutating receipts mid-flight to inject an orphan receipt after valid import starts must not corrupt DB
+    const validBundle = structuredClone(backup);
+    const validImportPromise = dst.importBackup(validBundle);
+    validBundle.receipts.push({
+      key: makeReceiptKey("inst-injected-midflight", "cmd-midflight"),
+      instanceId: "inst-injected-midflight",
+      commandId: "cmd-midflight",
+      payloadHash: "sha256-v1:0000",
+      state: "completed",
+      response: {},
+    });
+    const res = await validImportPromise;
+    assert.equal(res.instances, 1);
+    assert.equal(await dst.getReceipt("inst-injected-midflight", "cmd-midflight"), null);
+  });
+
+  it("maintains parent-instance consistency under barrier-synchronized concurrent importBackup and startInstance", async () => {
+    const src = new MemoryBpmsStore();
+    const srcRt = new BpmsRuntime({ store: src, clock: () => 1_950_000_000_000 });
+    const dep = await srcRt.deployDefinition({ xml: LIBRARY_RETURN_XML, label: "Barrier Def" });
+    assert.equal(dep.ok, true);
+    const started = await srcRt.startInstance({
+      definitionVersionId: dep.definition.definitionVersionId,
+      instanceId: "inst-barrier-1",
+      commandId: "cmd-barrier-start",
+      actor: "counter-1",
+    });
+    assert.equal(started.ok, true);
+    const fullBackup = await src.exportBackup();
+
+    const dstEnv = await createStore("indexeddb", "r6_barrier");
+    try {
+      const dstRt = new BpmsRuntime({ store: dstEnv.store, clock: () => 1_950_000_001_000 });
+      await dstEnv.store.putDefinition(dep.definition);
+
+      // Deterministic barrier: release both concurrent operations in the exact same tick (no fixed sleep)
+      let releaseBarrier;
+      const barrier = new Promise((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const pImport = barrier.then(() => dstEnv.store.importBackup(structuredClone(fullBackup)));
+      const pStart = barrier.then(() =>
+        dstRt.startInstance({
+          definitionVersionId: dep.definition.definitionVersionId,
+          instanceId: "inst-barrier-live",
+          commandId: "cmd-barrier-live",
+          actor: "counter-live",
+        }),
+      );
+      releaseBarrier();
+      const [importRes, startRes] = await Promise.all([pImport, pStart]);
+      assert.equal(importRes.instances, 1);
+      assert.equal(startRes.ok, true);
+
+      // Verify every persisted receipt and journal entry has a matching parent instance
+      const afterBackup = await dstEnv.store.exportBackup();
+      const instIds = new Set(afterBackup.instances.map((i) => i.instance_id));
+      assert.ok(instIds.has("inst-barrier-1"));
+      assert.ok(instIds.has("inst-barrier-live"));
+      for (const r of afterBackup.receipts) {
+        assert.ok(instIds.has(r.instanceId), `Orphan receipt detected for ${r.instanceId}`);
+      }
+      for (const j of afterBackup.journal) {
+        assert.ok(instIds.has(j.instance_id), `Orphan journal detected for ${j.instance_id}`);
+      }
+    } finally {
+      await dstEnv.cleanup();
+    }
   });
 });

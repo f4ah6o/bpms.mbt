@@ -15,11 +15,21 @@ function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
 }
 
-async function resolveExistingReceiptReplay(
-  store,
+async function readReceiptAndInstance(store, instanceId, commandId) {
+  if (typeof store.getReceiptWithInstance === "function") {
+    return store.getReceiptWithInstance(instanceId, commandId);
+  }
+  const receipt = await store.getReceipt(instanceId, commandId);
+  if (!receipt) return { receipt: null, instance: null };
+  const instance = await store.getInstance(instanceId);
+  return { receipt, instance };
+}
+
+function resolveExistingReceiptReplay(
   instanceId,
   commandId,
   existingReceipt,
+  existingInst,
   payloadHash,
   legacyPayloadHash,
 ) {
@@ -31,7 +41,6 @@ async function resolveExistingReceiptReplay(
     incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
   });
   if (check.status === "replay") {
-    const existingInst = await store.getInstance(instanceId);
     if (!existingInst) {
       return {
         ok: false,
@@ -47,7 +56,7 @@ async function resolveExistingReceiptReplay(
         ],
       };
     }
-    return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
+    return { ...structuredClone(existingReceipt.response), ok: true, replayed: true };
   }
   return {
     ok: false,
@@ -426,13 +435,17 @@ export class BpmsRuntime {
     const observedTimeMs = this.clock();
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
-        this.store,
         instanceId,
         commandId,
         existingReceipt,
+        existingInstForReplay,
         payloadHash,
         legacyPayloadHash,
       );
@@ -491,13 +504,17 @@ export class BpmsRuntime {
     const commandPayload = deepFreeze({ op: "claim", instanceId, activationId, actor, actorRole });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
-        this.store,
         instanceId,
         commandId,
         existingReceipt,
+        existingInstForReplay,
         payloadHash,
         legacyPayloadHash,
       );
@@ -585,13 +602,17 @@ export class BpmsRuntime {
     });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
-        this.store,
         instanceId,
         commandId,
         existingReceipt,
+        existingInstForReplay,
         payloadHash,
         legacyPayloadHash,
       );

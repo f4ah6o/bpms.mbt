@@ -1040,7 +1040,7 @@ async function openRestorePreview(bundle) {
     confirmBtn.disabled = true;
     const diags = Array.isArray(inspection.definitionDiagnostics) ? inspection.definitionDiagnostics : [];
     const missingParentRefs = (Array.isArray(inspection.missingReferences) ? inspection.missingReferences : []).filter(
-      (m) => m?.code === "missing-parent-instance",
+      (m) => m && typeof m.code === "string" && typeof m.reason === "string",
     );
     const structuredReasons = new Set([
       ...diags.map((d) => d?.reason).filter((r) => typeof r === "string"),
