@@ -258,6 +258,55 @@ test("R9 fixed-seed differential test: IndexedInstanceChildMap matches naive ful
     assertParity(`step=${step}`);
   }
 
+  // Edge cases: Role R counterexamples — missing or mismatched child instance_id in commitPlan
+  const edgeStore = new MemoryBpmsStore();
+  const edgeRes1 = await edgeStore.commitPlan({
+    instanceId: "inst-1",
+    commandId: "c-edge-1",
+    expectedRevision: 0,
+    payloadHash,
+    nextInstance: {
+      instance_id: "inst-1",
+      definition_version_id: "diff@v1-00000000",
+      status: "running",
+      revision: 1,
+      work_items: [
+        { activation_id: "a-missing", status: "open" },
+        { activation_id: "a-mismatch", instance_id: "inst-2", status: "open" },
+      ],
+      timers: [{ timer_id: "t-missing", status: "pending", due_at_ms: 100 }],
+    },
+    response: { instance: { instance_id: "inst-1", revision: 1 } },
+  });
+  assert.equal(edgeRes1.ok, true);
+  assert.deepEqual(edgeStore.workItems.getKeysByInstance("inst-1").sort(), ["inst-1::a-mismatch", "inst-1::a-missing"]);
+  assert.deepEqual(edgeStore.workItems.getKeysByInstance("inst-2"), []);
+  assert.deepEqual(edgeStore.timers.getKeysByInstance("inst-1"), ["inst-1::t-missing"]);
+  // Updating inst-2 must NOT delete inst-1's children; clearing inst-1 must remove all with 0 orphans
+  const edgeRes2 = await edgeStore.commitPlan({
+    instanceId: "inst-2",
+    commandId: "c-edge-2",
+    expectedRevision: 0,
+    payloadHash,
+    nextInstance: { instance_id: "inst-2", revision: 1, work_items: [], timers: [] },
+    response: { instance: { instance_id: "inst-2", revision: 1 } },
+  });
+  assert.equal(edgeRes2.ok, true);
+  assert.equal(edgeStore.workItems.size, 2);
+  const edgeRes3 = await edgeStore.commitPlan({
+    instanceId: "inst-1",
+    commandId: "c-edge-3",
+    expectedRevision: 1,
+    payloadHash,
+    nextInstance: { instance_id: "inst-1", revision: 2, work_items: [], timers: [] },
+    response: { instance: { instance_id: "inst-1", revision: 2 } },
+  });
+  assert.equal(edgeRes3.ok, true);
+  assert.equal(edgeStore.workItems.size, 0);
+  assert.equal(edgeStore.timers.size, 0);
+  assert.equal(edgeStore.workItems.getIndexedBucketCount(), 0);
+  assert.equal(edgeStore.timers.getIndexedBucketCount(), 0);
+
   // Edge cases: constructor(entries), in-place mutation of row.instance_id, malformed/null/empty instance_id
   const seeded = new store.workItems.constructor([
     ["k1", { key: "k1", instance_id: "i-init", status: "open" }],
@@ -307,53 +356,35 @@ async function seedLibraryRuntime(store) {
     variables: { bookCount: 2, memberTier: "regular" },
   });
   assert.equal(s1.ok, true);
-  const w0 = s1.instance.work_items.find((w) => w.status === "open");
-  const c1 = await runtime.claimWorkItem({
-    instanceId: "inst-alpha",
-    activationId: w0.activation_id,
-    actor: "lib-1",
-    actorRole: w0.candidate_role,
-    commandId: "cmd-a-claim-0",
-    expectedRevision: s1.instance.revision,
-  });
-  assert.equal(c1.ok, true);
-  const d1 = await runtime.completeWorkItem({
-    instanceId: "inst-alpha",
-    activationId: w0.activation_id,
-    actor: "lib-1",
-    actorRole: w0.candidate_role,
-    commandId: "cmd-a-comp-0",
-    expectedRevision: c1.instance.revision,
-    variables: { reviewDecision: "accept" },
-  });
-  assert.equal(d1.ok, true);
-
-  // Advance parallel branches so a real timer is active
-  let cur = d1.instance;
-  let stepIdx = 1;
-  for (const w of cur.work_items.filter((x) => x.status === "open")) {
+  // Advance tasks until inst-alpha reaches the pending PT10S timer
+  let cur = s1.instance;
+  let stepIdx = 0;
+  while (cur.timers.filter((t) => t.status === "pending").length === 0 && stepIdx < 8) {
+    const open = cur.work_items.find((x) => x.status === "open");
+    assert.ok(open, `Expected open work item at step ${stepIdx}`);
     const cl = await runtime.claimWorkItem({
       instanceId: "inst-alpha",
-      activationId: w.activation_id,
+      activationId: open.activation_id,
       actor: "lib-1",
-      actorRole: w.candidate_role,
+      actorRole: open.candidate_role,
       commandId: `cmd-a-claim-${stepIdx}`,
       expectedRevision: cur.revision,
     });
-    assert.equal(cl.ok, true);
+    assert.equal(cl.ok, true, `claim failed at step ${stepIdx}: ${cl.error_message}`);
     const cp = await runtime.completeWorkItem({
       instanceId: "inst-alpha",
-      activationId: w.activation_id,
+      activationId: open.activation_id,
       actor: "lib-1",
-      actorRole: w.candidate_role,
+      actorRole: open.candidate_role,
       commandId: `cmd-a-comp-${stepIdx}`,
       expectedRevision: cl.instance.revision,
-      variables: {},
+      variables: { reviewDecision: "accept" },
     });
-    assert.equal(cp.ok, true);
+    assert.equal(cp.ok, true, `complete failed at step ${stepIdx}: ${cp.error_message}`);
     cur = cp.instance;
     stepIdx += 1;
   }
+  assert.ok(cur.timers.some((t) => t.status === "pending"), "inst-alpha should have an active pending timer");
 
   // Second instance with open workItem
   const s2 = await runtime.startInstance({

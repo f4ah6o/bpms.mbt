@@ -49,6 +49,13 @@ function instrumentMapIterations(map) {
         if (!step.done) visits += 1;
         return step;
       },
+      return(value) {
+        return typeof iter.return === "function" ? iter.return(value) : { done: true, value };
+      },
+      throw(err) {
+        if (typeof iter.throw === "function") return iter.throw(err);
+        throw err;
+      },
     };
   }
 
@@ -434,18 +441,20 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
 
   // 3. importBackup matrix: vary existing count and imported count separately, separating inspect vs import
   const importCells = [
-    { existing: 100, imported: 10, warmup: 2, iterations: 11 },
-    { existing: 1000, imported: 1, warmup: 2, iterations: 11 },
-    { existing: 1000, imported: 10, warmup: 2, iterations: 11 },
-    { existing: 1000, imported: 50, warmup: 1, iterations: 7 },
-    { existing: 10000, imported: 10, warmup: 1, iterations: 5 },
+    { existing: 100, imported: 10, policy: "keep-existing", overlap: false, warmup: 2, iterations: 11 },
+    { existing: 1000, imported: 1, policy: "keep-existing", overlap: false, warmup: 2, iterations: 11 },
+    { existing: 1000, imported: 10, policy: "keep-existing", overlap: false, warmup: 2, iterations: 11 },
+    { existing: 1000, imported: 10, policy: "overwrite", overlap: true, warmup: 2, iterations: 11 },
+    { existing: 1000, imported: 50, policy: "keep-existing", overlap: false, warmup: 1, iterations: 7 },
+    { existing: 10000, imported: 10, policy: "keep-existing", overlap: false, warmup: 1, iterations: 5 },
   ];
 
   for (const cell of importCells) {
     const src = new MemoryBpmsStore();
     const pHash = await hashCommandPayload({ imp: cell });
     for (let k = 0; k < cell.imported; k += 1) {
-      const instId = `imp-${cell.existing}-${cell.imported}-${k}`;
+      const instId = cell.overlap ? `inst-${k}` : `imp-${cell.existing}-${cell.imported}-${k}`;
+      const rev = cell.overlap ? 2 : 1;
       await src.commitPlan({
         instanceId: instId,
         commandId: `cmd-imp-${k}`,
@@ -455,12 +464,12 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
           instance_id: instId,
           definition_version_id: "bench@v1-00000000",
           status: "running",
-          revision: 1,
-          work_items: makeWorkItems(instId, 1, 1),
-          timers: makeTimers(instId, 1, 1),
+          revision: rev,
+          work_items: makeWorkItems(instId, 1, rev),
+          timers: makeTimers(instId, 1, rev),
         },
-        journalEntry: { key: `${instId}::00000001`, instance_id: instId, revision: 1, command_id: `cmd-imp-${k}` },
-        response: { instance: { instance_id: instId, definition_version_id: "bench@v1-00000000", revision: 1, status: "running" } },
+        journalEntry: { key: `${instId}::${String(rev).padStart(8, "0")}`, instance_id: instId, revision: rev, command_id: `cmd-imp-${k}` },
+        response: { instance: { instance_id: instId, definition_version_id: "bench@v1-00000000", revision: rev, status: "running" } },
       });
     }
     const bundle = await src.exportBackup();
@@ -468,12 +477,12 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
     // Measure inspectBackup separately
     const baseForInspect = await seedStore(MemoryBpmsStore, hashCommandPayload, cell.existing);
     for (let w = 0; w < cell.warmup; w += 1) {
-      await baseForInspect.store.inspectBackup(bundle, { conflictPolicy: "keep-existing" });
+      await baseForInspect.store.inspectBackup(bundle, { conflictPolicy: cell.policy });
     }
     const inspectTimes = [];
     for (let it = 0; it < cell.iterations; it += 1) {
       const t0 = performance.now();
-      const insp = await baseForInspect.store.inspectBackup(bundle, { conflictPolicy: "keep-existing" });
+      const insp = await baseForInspect.store.inspectBackup(bundle, { conflictPolicy: cell.policy });
       inspectTimes.push(performance.now() - t0);
       if (!insp.ok) throw new Error(`inspectBackup failed: ${JSON.stringify(insp.errors)}`);
     }
@@ -483,12 +492,13 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
     let totalImportVisits = 0;
     let totalWiVisits = 0;
     let totalTmVisits = 0;
+    let lastPostImportHeapDelta = 0;
     for (let it = 0; it < cell.warmup + cell.iterations; it += 1) {
       const dst = await seedStore(MemoryBpmsStore, hashCommandPayload, cell.existing);
       const wiP = instrumentMapIterations(dst.store.workItems);
       const tmP = instrumentMapIterations(dst.store.timers);
       const t0 = performance.now();
-      const res = await dst.store.importBackup(bundle, { conflictPolicy: "keep-existing" });
+      const res = await dst.store.importBackup(bundle, { conflictPolicy: cell.policy });
       const elapsed = performance.now() - t0;
       const wiR = wiP.read();
       const tmR = tmP.read();
@@ -500,6 +510,10 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
         totalImportVisits += wiR.visits + tmR.visits;
         totalWiVisits += wiR.visits;
         totalTmVisits += tmR.visits;
+        if (it === cell.warmup + cell.iterations - 1) {
+          forceGc();
+          lastPostImportHeapDelta = process.memoryUsage().heapUsed - dst.memory.beforeSeedHeapBytes;
+        }
       }
     }
 
@@ -510,7 +524,7 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
       category: "importBackup",
       existing: cell.existing,
       imported: cell.imported,
-      op: `existing=${cell.existing}_imported=${cell.imported}`,
+      op: `existing=${cell.existing}_imported=${cell.imported}_${cell.policy}`,
       warmup: cell.warmup,
       iterations: cell.iterations,
       inspectMedianMs: inspectMed,
@@ -521,7 +535,7 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
       visitsPerOp: round3(totalImportVisits / cell.iterations),
       workItemVisitsPerOp: round3(totalWiVisits / cell.iterations),
       timerVisitsPerOp: round3(totalTmVisits / cell.iterations),
-      retainedDeltaBytes: baseForInspect.memory.retainedDeltaBytes,
+      retainedDeltaBytes: lastPostImportHeapDelta || baseForInspect.memory.retainedDeltaBytes,
       gcExposed: baseForInspect.memory.gcExposed,
       rawInspectMs: inspectTimes.map(round3),
       rawImportMs: importTimes.map(round3),

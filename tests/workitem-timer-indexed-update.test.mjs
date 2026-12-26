@@ -88,7 +88,7 @@ function instrumentMapIterations(map) {
   };
 }
 
-test("R9 BEFORE reproduction: MemoryBpmsStore.commitPlan visits 0 unrelated workItems/timers at N=100, 1000, 10000", async () => {
+test("R9 indexed workItems/timers: MemoryBpmsStore.commitPlan visits 0 unrelated children at N=100, 1000, 10000", async () => {
   for (const n of [100, 1000, 10000]) {
     const db = new MemoryBpmsStore();
     for (let i = 0; i < n; i += 1) {
@@ -166,7 +166,7 @@ test("R9 BEFORE reproduction: MemoryBpmsStore.commitPlan visits 0 unrelated work
   }
 });
 
-test("R9 BEFORE reproduction: MemoryBpmsStore.importBackup avoids per-instance full rescan of workItems/timers", async () => {
+test("R9 indexed workItems/timers: MemoryBpmsStore.importBackup avoids per-instance full rescan under keep-existing and overwrite", async () => {
   const existingN = 1000;
   const importedK = 20;
 
@@ -236,13 +236,48 @@ test("R9 BEFORE reproduction: MemoryBpmsStore.importBackup avoids per-instance f
     );
     assert.equal(target.workItems.size, existingN + importedK);
     assert.equal(target.timers.size, existingN + importedK);
+
+    // Also verify overwrite policy replacing overlapping instances avoids O(K * (W + T)) rescan
+    const ovSrc = new MemoryBpmsStore();
+    for (let k = 0; k < importedK; k += 1) {
+      const instId = `existing-${k}`;
+      const r = await ovSrc.commitPlan({
+        instanceId: instId,
+        commandId: `cmd-ov-${k}`,
+        expectedRevision: 0,
+        payloadHash,
+        nextInstance: {
+          instance_id: instId,
+          definition_version_id: "def@v1-00000000",
+          status: "running",
+          revision: 2,
+          work_items: [{ activation_id: "a2", instance_id: instId, status: "open", candidate_role: "staff" }],
+          timers: [{ timer_id: "t2", instance_id: instId, status: "pending", due_at_ms: 9000 }],
+        },
+        journalEntry: { key: `${instId}::00000002`, instance_id: instId, revision: 2, command_id: `cmd-ov-${k}` },
+        response: { instance: { instance_id: instId, definition_version_id: "def@v1-00000000", revision: 2, status: "running" } },
+      });
+      assert.equal(r.ok, true);
+    }
+    const ovBundle = await ovSrc.exportBackup();
+    wiProbe.reset();
+    tmProbe.reset();
+    const ovRes = await target.importBackup(ovBundle, { conflictPolicy: "overwrite" });
+    assert.equal(ovRes.instances, importedK);
+    const ovVisits = wiProbe.read().visits + tmProbe.read().visits;
+    assert.ok(
+      ovVisits < 10 * (existingN + importedK),
+      `overwrite importBackup must not perform O(K * (W + T)) rescan (got ${ovVisits} visits)`,
+    );
+    assert.equal(target.workItems.has("existing-0::a1"), false);
+    assert.equal(target.workItems.has("existing-0::a2"), true);
   } finally {
     wiProbe.restore();
     tmProbe.restore();
   }
 });
 
-test("R9 BEFORE reproduction: real Midori City Library BPMN + BpmsRuntime lifecycle avoids full workItems/timers scans", async () => {
+test("R9 indexed workItems/timers: real Midori City Library BPMN + BpmsRuntime lifecycle avoids full scans", async () => {
   let nowMs = 1_700_000_000_000;
   const store = new MemoryBpmsStore();
   const runtime = new BpmsRuntime({ store, clock: () => nowMs });

@@ -2448,6 +2448,17 @@ class IndexedJournalMap extends Map {
     return instMap ? Array.from(instMap.values()) : [];
   }
 
+  deleteByInstance(instanceId) {
+    const instMap = this.#byInstance.get(instanceId);
+    if (!instMap) return 0;
+    const keys = Array.from(instMap.keys());
+    for (const key of keys) {
+      this.#unindex(key);
+      super.delete(key);
+    }
+    return keys.length;
+  }
+
   getByInstanceCommand(instanceId, commandId) {
     const cmdMap = this.#byInstanceCommand.get(instanceId)?.get(commandId);
     const matches = cmdMap ? Array.from(cmdMap.values()) : [];
@@ -3090,16 +3101,18 @@ export class MemoryBpmsStore {
     }
 
     // Pre-clone all new records before mutating any Map so clone errors cannot leave partial writes.
+    // Normalize child instance_id to the committed instanceId so omitted/mismatched fields cannot
+    // orphan keys or corrupt another instance's secondary index bucket.
     const clonedNextInstance = structuredClone(nextInstance);
     const stagedWorkItems = [];
     for (const item of nextInstance.work_items) {
       const key = `${instanceId}::${item.activation_id}`;
-      stagedWorkItems.push([key, { ...structuredClone(item), key }]);
+      stagedWorkItems.push([key, { ...structuredClone(item), instance_id: instanceId, key }]);
     }
     const stagedTimers = [];
     for (const tmr of nextInstance.timers) {
       const key = `${instanceId}::${tmr.timer_id}`;
-      stagedTimers.push([key, { ...structuredClone(tmr), key }]);
+      stagedTimers.push([key, { ...structuredClone(tmr), instance_id: instanceId, key }]);
     }
     const stagedJournal = journalEntry
       ? {
@@ -3230,9 +3243,7 @@ export class MemoryBpmsStore {
           this.instances.delete(instId);
           this.workItems.deleteByInstance(instId);
           this.timers.deleteByInstance(instId);
-        }
-        for (const [key, j] of this.journal.entries()) {
-          if (replaceSet.has(j.instance_id)) this.journal.delete(key);
+          this.journal.deleteByInstance(instId);
         }
         for (const [key, r] of this.receipts.entries()) {
           if (replaceSet.has(r.instanceId)) this.receipts.delete(key);
