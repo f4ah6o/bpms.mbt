@@ -26,6 +26,7 @@ import {
   allocateNextDefinitionRecord,
   buildArchiveEntries,
   buildLegacyArchiveExport,
+  captureBackupInput,
   classifySnapshotForQuarantine,
   computeDefinitionDigests,
   computeSnapshotFingerprint,
@@ -807,40 +808,66 @@ export class IndexedDbBpmsStore {
     };
   }
 
-  async inspectBackup(bundle, options = {}) {
-    const db = await this.open();
-    const currentSnapshot = await this._readActiveSnapshot(db);
-    const tx = db.transaction(["archivedLegacy"], "readonly");
+  async _readActiveSnapshotWithArchiveKeys(db) {
+    const tx = db.transaction(ALL_STORES, "readonly");
     const done = txDone(tx);
-    const archivedKeys = await reqPromise(tx.objectStore("archivedLegacy").getAllKeys());
+    const [definitions, instances, workItems, timers, receipts, journal, metaRecords, archivedKeys] = await Promise.all([
+      reqPromise(tx.objectStore("definitions").getAll()),
+      reqPromise(tx.objectStore("instances").getAll()),
+      reqPromise(tx.objectStore("workItems").getAll()),
+      reqPromise(tx.objectStore("timers").getAll()),
+      reqPromise(tx.objectStore("receipts").getAll()),
+      reqPromise(tx.objectStore("journal").getAll()),
+      reqPromise(tx.objectStore("meta").getAll()),
+      reqPromise(tx.objectStore("archivedLegacy").getAllKeys()),
+    ]);
     await done;
-    return inspectBackupBundle(bundle, currentSnapshot, {
-      currentArchivedKeys: new Set(archivedKeys),
-      testLegacyDigests: options.testLegacyDigests,
-      conflictPolicy: options.conflictPolicy,
+    const definitionVersionSeq = extractDefinitionVersionSeq(definitions, metaRecords);
+    return {
+      snapshot: { definitions, instances, workItems, timers, receipts, journal, definitionVersionSeq },
+      archivedKeys: new Set(archivedKeys),
+    };
+  }
+
+  async inspectBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller bundle and options synchronously before any await
+    const captured = captureBackupInput(bundle, options);
+    if (!captured.ok) {
+      return captured.failure;
+    }
+    const db = await this.open();
+    const { snapshot: currentSnapshot, archivedKeys } = await this._readActiveSnapshotWithArchiveKeys(db);
+    return inspectBackupBundle(captured.bundle, currentSnapshot, {
+      currentArchivedKeys: archivedKeys,
+      testLegacyDigests: captured.options.testLegacyDigests,
+      conflictPolicy: captured.options.conflictPolicy,
+      alreadyCloned: true,
     });
   }
 
   /**
    * Non-destructive, atomic merge restore of `bpms.mbt/backup@1`.
    * Classifies previous-sample records into `archivedLegacy` without clearing active stores,
-   * re-verifying the live snapshot fingerprint inside the write transaction to avoid TOCTOU races.
+   * validates stored definition IRs against canonical XML strictly outside the write transaction,
+   * and re-verifies the live snapshot fingerprint inside the write transaction to avoid TOCTOU races.
    */
   async importBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller bundle and options synchronously before any await or retry
+    const captured = captureBackupInput(bundle, options);
+    if (!captured.ok) {
+      throw createStructuredError("invalid-backup", captured.failure.errors.join("; "), captured.failure);
+    }
     const db = await this.open();
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const currentSnapshot = await this._readActiveSnapshot(db);
+      const { snapshot: currentSnapshot, archivedKeys } = await this._readActiveSnapshotWithArchiveKeys(db);
       const expectedFingerprint = computeSnapshotFingerprint(currentSnapshot);
-      const archTx = db.transaction(["archivedLegacy"], "readonly");
-      const archDone = txDone(archTx);
-      const archivedKeys = await reqPromise(archTx.objectStore("archivedLegacy").getAllKeys());
-      await archDone;
 
-      const inspection = await inspectBackupBundle(bundle, currentSnapshot, {
-        currentArchivedKeys: new Set(archivedKeys),
-        testLegacyDigests: options.testLegacyDigests,
-        conflictPolicy: options.conflictPolicy,
+      const inspection = await inspectBackupBundle(captured.bundle, currentSnapshot, {
+        currentArchivedKeys: archivedKeys,
+        testLegacyDigests: captured.options.testLegacyDigests,
+        conflictPolicy: captured.options.conflictPolicy,
+        alreadyCloned: true,
       });
       if (!inspection.ok) {
         throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
