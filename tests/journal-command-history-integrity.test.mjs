@@ -7,12 +7,12 @@ import {
   IndexedDbBpmsStore,
   LIBRARY_BATCH_RESERVATION_XML,
   MemoryBpmsStore,
-  canonicalJson,
   hashCommandPayload,
   hashPayload,
   makeReceiptKey,
   validateReceiptResponseConsistency,
 } from "../js/index.mjs";
+import { canonicalJson } from "../js/store-contract.mjs";
 
 function deleteDb(name) {
   return new Promise((resolve, reject) => {
