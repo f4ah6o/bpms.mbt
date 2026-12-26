@@ -378,7 +378,7 @@ async function seedLibraryRuntime(store) {
       actorRole: open.candidate_role,
       commandId: `cmd-a-comp-${stepIdx}`,
       expectedRevision: cl.instance.revision,
-      variables: { reviewDecision: "accept" },
+      input: { reviewDecision: "accept" },
     });
     assert.equal(cp.ok, true, `complete failed at step ${stepIdx}: ${cp.error_message}`);
     cur = cp.instance;

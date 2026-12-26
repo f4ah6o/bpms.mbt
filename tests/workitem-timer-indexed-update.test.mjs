@@ -338,7 +338,7 @@ test("R9 indexed workItems/timers: real Midori City Library BPMN + BpmsRuntime l
       actorRole: open0[0].candidate_role,
       commandId: "cmd-target-complete-0",
       expectedRevision: claimed.instance.revision,
-      variables: { reviewDecision: "accept" },
+      input: { reviewDecision: "accept" },
     });
     assert.equal(completed.ok, true);
 
