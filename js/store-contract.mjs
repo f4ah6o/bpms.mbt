@@ -2549,12 +2549,103 @@ class IndexedJournalMap extends Map {
   }
 }
 
+/**
+ * Secondary-indexed Map for `MemoryBpmsStore.workItems` and `MemoryBpmsStore.timers`
+ * keyed by `instance_id`. Maintains `#byInstance: Map<instanceId, Set<key>>` and
+ * `#indexedInstance: Map<key, instanceId>` across all write paths (`commitPlan`,
+ * `importBackup`, `runMigration`, `clearAll`) and direct `set`/`delete`/`clear`
+ * mutations while preserving `instanceof Map`, insertion order, and primary keys.
+ */
+class IndexedInstanceChildMap extends Map {
+  #byInstance = new Map();
+  #indexedInstance = new Map();
+
+  constructor(entries = undefined) {
+    // Call super() with no args so private fields initialize before set() runs.
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) {
+        this.set(k, v);
+      }
+    }
+  }
+
+  set(key, value) {
+    if (super.has(key)) {
+      this.#unindex(key);
+    }
+    super.set(key, value);
+    this.#index(key, value);
+    return this;
+  }
+
+  delete(key) {
+    if (!super.has(key)) return false;
+    this.#unindex(key);
+    return super.delete(key);
+  }
+
+  clear() {
+    this.#byInstance.clear();
+    this.#indexedInstance.clear();
+    super.clear();
+  }
+
+  getKeysByInstance(instanceId) {
+    const bucket = this.#byInstance.get(instanceId);
+    return bucket ? Array.from(bucket) : [];
+  }
+
+  getIndexedBucketCount() {
+    return this.#byInstance.size;
+  }
+
+  deleteByInstance(instanceId) {
+    const bucket = this.#byInstance.get(instanceId);
+    if (!bucket) return 0;
+    const count = bucket.size;
+    for (const key of bucket) {
+      this.#indexedInstance.delete(key);
+      super.delete(key);
+    }
+    this.#byInstance.delete(instanceId);
+    return count;
+  }
+
+  #index(key, row) {
+    if (!isPlainObject(row)) return;
+    const instId = row.instance_id;
+    if (typeof instId !== "string" || instId.length === 0) return;
+    let bucket = this.#byInstance.get(instId);
+    if (!bucket) {
+      bucket = new Set();
+      this.#byInstance.set(instId, bucket);
+    }
+    bucket.add(key);
+    this.#indexedInstance.set(key, instId);
+  }
+
+  #unindex(key) {
+    // Use recorded instanceId rather than live row.instance_id so in-place mutations cannot leak phantom buckets.
+    const instId = this.#indexedInstance.get(key);
+    if (instId === undefined) return;
+    this.#indexedInstance.delete(key);
+    const bucket = this.#byInstance.get(instId);
+    if (bucket) {
+      bucket.delete(key);
+      if (bucket.size === 0) {
+        this.#byInstance.delete(instId);
+      }
+    }
+  }
+}
+
 export class MemoryBpmsStore {
   constructor() {
     this.definitions = new Map();
     this.instances = new Map();
-    this.workItems = new Map();
-    this.timers = new Map();
+    this.workItems = new IndexedInstanceChildMap();
+    this.timers = new IndexedInstanceChildMap();
     this.receipts = new Map();
     this.journal = new IndexedJournalMap();
     this.meta = new Map();
@@ -2998,27 +3089,41 @@ export class MemoryBpmsStore {
       this.onBeforeCommit({ instanceId, commandId, expectedRevision, nextInstance });
     }
 
-    this.instances.set(instanceId, structuredClone(nextInstance));
-
-    for (const [key, item] of this.workItems.entries()) {
-      if (item.instance_id === instanceId) this.workItems.delete(key);
-    }
+    // Pre-clone all new records before mutating any Map so clone errors cannot leave partial writes.
+    const clonedNextInstance = structuredClone(nextInstance);
+    const stagedWorkItems = [];
     for (const item of nextInstance.work_items) {
       const key = `${instanceId}::${item.activation_id}`;
-      this.workItems.set(key, { ...structuredClone(item), key });
+      stagedWorkItems.push([key, { ...structuredClone(item), key }]);
     }
-
-    for (const [key, tmr] of this.timers.entries()) {
-      if (tmr.instance_id === instanceId) this.timers.delete(key);
-    }
+    const stagedTimers = [];
     for (const tmr of nextInstance.timers) {
       const key = `${instanceId}::${tmr.timer_id}`;
-      this.timers.set(key, { ...structuredClone(tmr), key });
+      stagedTimers.push([key, { ...structuredClone(tmr), key }]);
+    }
+    const stagedJournal = journalEntry
+      ? {
+          ...structuredClone(journalEntry),
+          key: `${instanceId}::${String(journalEntry.revision).padStart(8, "0")}`,
+        }
+      : null;
+    const clonedReceiptResponse = structuredClone(response);
+    const clonedReturnResponse = structuredClone(response);
+
+    this.instances.set(instanceId, clonedNextInstance);
+
+    this.workItems.deleteByInstance(instanceId);
+    for (const [key, item] of stagedWorkItems) {
+      this.workItems.set(key, item);
     }
 
-    if (journalEntry) {
-      const jKey = `${instanceId}::${String(journalEntry.revision).padStart(8, "0")}`;
-      this.journal.set(jKey, { ...structuredClone(journalEntry), key: jKey });
+    this.timers.deleteByInstance(instanceId);
+    for (const [key, tmr] of stagedTimers) {
+      this.timers.set(key, tmr);
+    }
+
+    if (stagedJournal) {
+      this.journal.set(stagedJournal.key, stagedJournal);
     }
 
     this.receipts.set(receiptKey, {
@@ -3028,10 +3133,10 @@ export class MemoryBpmsStore {
       payloadHash,
       hashVersion: detectPayloadHashVersion(payloadHash),
       state: "completed",
-      response: structuredClone(response),
+      response: clonedReceiptResponse,
     });
 
-    return { ok: true, replayed: false, response: structuredClone(response) };
+    return { ok: true, replayed: false, response: clonedReturnResponse };
   }
 
   async exportBackup() {
@@ -3110,16 +3215,21 @@ export class MemoryBpmsStore {
       } = inspection.plan;
       const nowMs = Date.now();
 
-      if (replaceInstanceUnitIds.length > 0) {
-        const replaceSet = new Set(replaceInstanceUnitIds);
+      // Pre-clone all records before mutating any live Map so clone failures cannot leave partial updates.
+      const stagedDefinitions = activeUpserts.definitions.map((def) => structuredClone(def));
+      const stagedInstances = activeUpserts.instances.map((inst) => structuredClone(inst));
+      const stagedWorkItems = activeUpserts.workItems.map((w) => structuredClone(w));
+      const stagedTimers = activeUpserts.timers.map((t) => structuredClone(t));
+      const stagedReceipts = activeUpserts.receipts.map((r) => structuredClone(r));
+      const stagedJournal = activeUpserts.journal.map((j) => structuredClone(j));
+      const stagedArchiveEntries = archiveEntries.map((entry) => structuredClone(entry));
+
+      const replaceSet = new Set(replaceInstanceUnitIds);
+      if (replaceSet.size > 0) {
         for (const instId of replaceSet) {
           this.instances.delete(instId);
-        }
-        for (const [key, item] of this.workItems.entries()) {
-          if (replaceSet.has(item.instance_id)) this.workItems.delete(key);
-        }
-        for (const [key, tmr] of this.timers.entries()) {
-          if (replaceSet.has(tmr.instance_id)) this.timers.delete(key);
+          this.workItems.deleteByInstance(instId);
+          this.timers.deleteByInstance(instId);
         }
         for (const [key, j] of this.journal.entries()) {
           if (replaceSet.has(j.instance_id)) this.journal.delete(key);
@@ -3129,36 +3239,34 @@ export class MemoryBpmsStore {
         }
       }
 
-      for (const def of activeUpserts.definitions) {
-        this.definitions.set(def.definitionVersionId, structuredClone(def));
+      for (const def of stagedDefinitions) {
+        this.definitions.set(def.definitionVersionId, def);
         this._raiseDefinitionSeq(def.processId, def.version, def.deployedAtMs ?? nowMs);
       }
       for (const seqEntry of definitionVersionSeq) {
         this._raiseDefinitionSeq(seqEntry.processId, seqEntry.lastVersion, nowMs);
       }
-      for (const inst of activeUpserts.instances) {
-        this.instances.set(inst.instance_id, structuredClone(inst));
-        for (const [key, item] of this.workItems.entries()) {
-          if (item.instance_id === inst.instance_id) this.workItems.delete(key);
-        }
-        for (const [key, tmr] of this.timers.entries()) {
-          if (tmr.instance_id === inst.instance_id) this.timers.delete(key);
+      for (const inst of stagedInstances) {
+        this.instances.set(inst.instance_id, inst);
+        if (!replaceSet.has(inst.instance_id)) {
+          this.workItems.deleteByInstance(inst.instance_id);
+          this.timers.deleteByInstance(inst.instance_id);
         }
       }
-      for (const w of activeUpserts.workItems) {
-        this.workItems.set(w.key, structuredClone(w));
+      for (const w of stagedWorkItems) {
+        this.workItems.set(w.key, w);
       }
-      for (const t of activeUpserts.timers) {
-        this.timers.set(t.key, structuredClone(t));
+      for (const t of stagedTimers) {
+        this.timers.set(t.key, t);
       }
-      for (const r of activeUpserts.receipts) {
-        this.receipts.set(r.key, structuredClone(r));
+      for (const r of stagedReceipts) {
+        this.receipts.set(r.key, r);
       }
-      for (const j of activeUpserts.journal) {
-        this.journal.set(j.key, structuredClone(j));
+      for (const j of stagedJournal) {
+        this.journal.set(j.key, j);
       }
-      for (const entry of archiveEntries) {
-        this.archivedLegacy.set(entry.key, structuredClone(entry));
+      for (const entry of stagedArchiveEntries) {
+        this.archivedLegacy.set(entry.key, entry);
       }
 
       return {

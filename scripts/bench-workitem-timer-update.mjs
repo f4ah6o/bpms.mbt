@@ -652,6 +652,10 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bpms-r9-base-"));
   try {
     execFileSync("git", ["worktree", "add", "--detach", tmpDir, args.baseSha], { stdio: "inherit" });
+    const nmSrc = path.join(process.cwd(), "node_modules");
+    if (fs.existsSync(nmSrc)) {
+      fs.symlinkSync(nmSrc, path.join(tmpDir, "node_modules"), "dir");
+    }
     const baseStorePath = path.join(tmpDir, "js/store-contract.mjs");
     const headSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 
