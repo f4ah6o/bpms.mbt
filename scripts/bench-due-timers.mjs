@@ -524,6 +524,9 @@ async function main() {
     if (!existsSync(join(baseDir, "node_modules")) && existsSync(join(repoRoot, "node_modules"))) {
       symlinkSync(join(repoRoot, "node_modules"), join(baseDir, "node_modules"), "dir");
     }
+    if (!existsSync(join(baseDir, "dist")) && existsSync(join(repoRoot, "dist"))) {
+      symlinkSync(join(repoRoot, "dist"), join(baseDir, "dist"), "dir");
+    }
 
     const runs = { base: [], head: [] };
     for (let r = 0; r < args.rounds; r++) {
