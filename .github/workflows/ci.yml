@@ -57,6 +57,9 @@ jobs:
       - name: Run R10 interleaved due-timers benchmark (base vs head)
         run: npm run bench:due-timers -- --base-sha 22480d5d6f6f96cf1b62b9559f8f07a8b67db1a3 --rounds 2 --out bench-r10.json
 
+      - name: Run R11 interleaved worklist benchmark (base vs head)
+        run: npm run bench:worklist -- --base-sha 96f1b67cedfb7eeb7abb65c51fe11a900c712a62 --rounds 2 --out bench-r11.json
+
       - name: Build static site
         env:
           GITHUB_SHA: ${{ github.sha }}

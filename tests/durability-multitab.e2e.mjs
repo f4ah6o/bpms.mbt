@@ -1083,6 +1083,171 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r8BrowserCheck.firedA + r8BrowserCheck.firedB, 1, "2-tab concurrent tickDueTimers must fire exactly once");
     console.log("R10_BROWSER_IDB_JSON=" + JSON.stringify(r8BrowserCheck));
 
+    // Race 9 (Round 11): Real-browser Chromium IndexedDB by_role_status lookup measurement
+    // + 2-tab concurrent claim race with 200 unrelated work items
+    const r9BrowserCheck = await (async () => {
+      const r9Db = `${dbName}_r9_worklist`;
+      const r9Ch = `ch_${r9Db}`;
+      const baseNow = 1_980_000_000_000;
+      const seedRes = await tabA.evaluate(
+        async ({ r9Db, r9Ch, baseNow }) => {
+          const store = new window.__bpms.IndexedDbBpmsStore({ dbName: r9Db, channelName: r9Ch });
+          try {
+            const rt = new window.__bpms.BpmsRuntime({ store, clock: () => baseNow });
+            const dep = await rt.deployDefinition({ xml: window.__bpms.LIBRARY_BATCH_RESERVATION_XML });
+            const st = await rt.startInstance({
+              definitionVersionId: dep.definition.definitionVersionId,
+              instanceId: "inst-r9-worklist",
+              commandId: "cmd-r9-start",
+              actor: "patron-r9",
+            });
+            const actId = st.instance.work_items.find((w) => w.status === "open").activation_id;
+            const rawDb = await store.open();
+            await new Promise((resolve, reject) => {
+              const tx = rawDb.transaction(["workItems"], "readwrite");
+              const ws = tx.objectStore("workItems");
+              for (let i = 0; i < 200; i++) {
+                ws.put({
+                  key: `other-${i}::act-${i}`,
+                  instance_id: `other-${i}`,
+                  activation_id: `act-${i}`,
+                  node_id: "reviewRequest",
+                  candidate_role: "x",
+                  status: "open",
+                  created_at_ms: baseNow - 10_000 + i,
+                });
+              }
+              tx.oncomplete = resolve;
+              tx.onerror = () => reject(tx.error);
+            });
+
+            const origStoreGetAll = IDBObjectStore.prototype.getAll;
+            const origIndexGetAll = IDBIndex.prototype.getAll;
+            let storeGetAllCalls = 0;
+            let indexGetAllCalls = 0;
+            let rowsFetched = 0;
+            IDBObjectStore.prototype.getAll = function (...args) {
+              const req = origStoreGetAll.apply(this, args);
+              if (this.name === "workItems") {
+                storeGetAllCalls += 1;
+                req.addEventListener("success", () => {
+                  if (Array.isArray(req.result)) rowsFetched += req.result.length;
+                });
+              }
+              return req;
+            };
+            IDBIndex.prototype.getAll = function (...args) {
+              const req = origIndexGetAll.apply(this, args);
+              if (this.objectStore?.name === "workItems" && this.name === "by_role_status") {
+                indexGetAllCalls += 1;
+                req.addEventListener("success", () => {
+                  if (Array.isArray(req.result)) rowsFetched += req.result.length;
+                });
+              }
+              return req;
+            };
+
+            try {
+              const t0 = performance.now();
+              const zeroRes = await store.listWorkItems({ role: "y", status: "open" });
+              const zeroMs = performance.now() - t0;
+              const zeroStats = {
+                storeGetAllCalls,
+                indexGetAllCalls,
+                rowsFetched,
+                returned: zeroRes.length,
+                ms: Math.round(zeroMs * 1000) / 1000,
+              };
+
+              storeGetAllCalls = 0;
+              indexGetAllCalls = 0;
+              rowsFetched = 0;
+              const t1 = performance.now();
+              const oneRes = await store.listWorkItems({ role: "patron", status: "open" });
+              const oneMs = performance.now() - t1;
+              const oneStats = {
+                storeGetAllCalls,
+                indexGetAllCalls,
+                rowsFetched,
+                returned: oneRes.length,
+                ms: Math.round(oneMs * 1000) / 1000,
+              };
+
+              return { zeroStats, oneStats, actId, revision: st.instance.revision };
+            } finally {
+              IDBObjectStore.prototype.getAll = origStoreGetAll;
+              IDBIndex.prototype.getAll = origIndexGetAll;
+            }
+          } finally {
+            await store.close();
+          }
+        },
+        { r9Db, r9Ch, baseNow },
+      );
+
+      // 2-tab concurrent claim race on inst-r9-worklist
+      const [claimA, claimB] = await Promise.all([
+        tabA.evaluate(
+          async ({ r9Db, r9Ch, actId, rev, baseNow }) => {
+            const s = new window.__bpms.IndexedDbBpmsStore({ dbName: r9Db, channelName: r9Ch });
+            try {
+              const rt = new window.__bpms.BpmsRuntime({ store: s, clock: () => baseNow + 100 });
+              return await rt.claimWorkItem({
+                instanceId: "inst-r9-worklist",
+                activationId: actId,
+                actor: "patron-a",
+                actorRole: "patron",
+                commandId: "cmd-r9-claim-a",
+                expectedRevision: rev,
+              });
+            } finally {
+              await s.close();
+            }
+          },
+          { r9Db, r9Ch, actId: seedRes.actId, rev: seedRes.revision, baseNow },
+        ),
+        tabB.evaluate(
+          async ({ r9Db, r9Ch, actId, rev, baseNow }) => {
+            const s = new window.__bpms.IndexedDbBpmsStore({ dbName: r9Db, channelName: r9Ch });
+            try {
+              const rt = new window.__bpms.BpmsRuntime({ store: s, clock: () => baseNow + 100 });
+              return await rt.claimWorkItem({
+                instanceId: "inst-r9-worklist",
+                activationId: actId,
+                actor: "patron-b",
+                actorRole: "patron",
+                commandId: "cmd-r9-claim-b",
+                expectedRevision: rev,
+              });
+            } finally {
+              await s.close();
+            }
+          },
+          { r9Db, r9Ch, actId: seedRes.actId, rev: seedRes.revision, baseNow },
+        ),
+      ]);
+
+      await tabA.evaluate((name) => {
+        try { indexedDB.deleteDatabase(name); } catch { /* ignore */ }
+      }, r9Db);
+
+      return {
+        zeroStats: seedRes.zeroStats,
+        oneStats: seedRes.oneStats,
+        claimWinners: [claimA.ok, claimB.ok].filter(Boolean).length,
+      };
+    })();
+    assert.equal(r9BrowserCheck.zeroStats.storeGetAllCalls, 0, "Chromium IDB 0-match must not call workItems.getAll()");
+    assert.equal(r9BrowserCheck.zeroStats.indexGetAllCalls, 1, "Chromium IDB 0-match must query by_role_status");
+    assert.equal(r9BrowserCheck.zeroStats.rowsFetched, 0, "Chromium IDB 0-match must fetch 0 rows");
+    assert.equal(r9BrowserCheck.zeroStats.returned, 0);
+    assert.equal(r9BrowserCheck.oneStats.storeGetAllCalls, 0, "Chromium IDB 1-match must not call workItems.getAll()");
+    assert.equal(r9BrowserCheck.oneStats.indexGetAllCalls, 1, "Chromium IDB 1-match must query by_role_status");
+    assert.equal(r9BrowserCheck.oneStats.rowsFetched, 1, "Chromium IDB 1-match must fetch exactly 1 row");
+    assert.equal(r9BrowserCheck.oneStats.returned, 1);
+    assert.equal(r9BrowserCheck.claimWinners, 1, "2-tab concurrent claim must have exactly 1 winner");
+    console.log("R11_BROWSER_IDB_JSON=" + JSON.stringify(r9BrowserCheck));
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 

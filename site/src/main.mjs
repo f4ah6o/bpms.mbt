@@ -777,7 +777,7 @@ async function refreshAll() {
   const [definitions, instances, workItems, archivedSummary] = await Promise.all([
     store.listDefinitions(),
     store.listInstances(),
-    store.listWorkItems({ role: state.currentRole }),
+    store.listWorkItems({ role: state.currentRole, status: "open" }),
     store.getArchivedSummary(),
   ]);
   state.definitions = definitions;

@@ -684,10 +684,29 @@ export class IndexedDbBpmsStore {
   async listWorkItems({ role = null, status = null } = {}) {
     const db = await this.open();
     const tx = db.transaction(["workItems"], "readonly");
-    const all = await reqPromise(tx.objectStore("workItems").getAll());
-    return all
-      .filter((w) => (!role || role === "admin" || w.candidate_role === role) && (!status || w.status === status))
-      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
+    const workStore = tx.objectStore("workItems");
+    let rows;
+    const useRoleStatusIndex =
+      typeof role === "string" &&
+      role.length > 0 &&
+      role !== "admin" &&
+      typeof status === "string" &&
+      status.length > 0 &&
+      workStore.indexNames.contains("by_role_status");
+    if (useRoleStatusIndex) {
+      // Why only (non-admin role + status): by_role_status already exists in schema v4
+      // without a DB version bump. role-only cannot use this compound index because IDB
+      // omits records with missing/null status, and status-only / admin+status do not
+      // justify a v5 migration (versionchange/blocked across open tabs).
+      const range = IDBKeyRange.only([role, status]);
+      rows = await reqPromise(workStore.index("by_role_status").getAll(range));
+    } else {
+      const all = await reqPromise(workStore.getAll());
+      rows = all.filter(
+        (w) => (!role || role === "admin" || w.candidate_role === role) && (!status || w.status === status),
+      );
+    }
+    return rows.sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
   }
 
   async listPendingTimers(nowMs = Infinity) {
