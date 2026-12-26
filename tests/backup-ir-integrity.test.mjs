@@ -342,12 +342,14 @@ test("Role R hardening: rejects tampered canonical_ir, strict-checks boolean/str
   const canInsp = await new MemoryBpmsStore().inspectBackup(tamperedCanonical);
   assert.equal(canInsp.ok, false, "Tampered ir.canonical_ir flow.target must be rejected");
 
-  // 2. Non-boolean is_default ("false"), non-boolean is_executable ("false"), non-string expression_language (123)
+  // 2. Non-boolean is_default (0 / "false"), non-boolean is_executable ("false"), non-string expression_language (123)
   const badDefault = structuredClone(validBackup);
-  const defFlow = badDefault.definitions[0].ir.flows.find((f) => f.is_default);
-  assert.ok(defFlow, "fixture must have a default flow");
-  defFlow.is_default = "false";
+  badDefault.definitions[0].ir.flows[0].is_default = 0;
   assert.equal((await new MemoryBpmsStore().inspectBackup(badDefault)).ok, false);
+
+  const badDefaultStr = structuredClone(validBackup);
+  badDefaultStr.definitions[0].ir.flows[0].is_default = "false";
+  assert.equal((await new MemoryBpmsStore().inspectBackup(badDefaultStr)).ok, false);
 
   const badExec = structuredClone(validBackup);
   badExec.definitions[0].ir.is_executable = "false";
