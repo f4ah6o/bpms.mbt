@@ -30,6 +30,7 @@ import {
   buildLegacyArchiveExport,
   captureBackupInput,
   classifySnapshotForQuarantine,
+  compareDueTimers,
   computeDefinitionDigests,
   computeSnapshotFingerprint,
   createEmptyCounts,
@@ -690,12 +691,23 @@ export class IndexedDbBpmsStore {
   }
 
   async listPendingTimers(nowMs = Infinity) {
+    if (typeof nowMs !== "number" || Number.isNaN(nowMs)) {
+      return [];
+    }
     const db = await this.open();
     const tx = db.transaction(["timers"], "readonly");
-    const all = await reqPromise(tx.objectStore("timers").getAll());
-    return all
-      .filter((t) => t.status === "pending" && t.due_at_ms <= nowMs)
-      .sort((a, b) => a.due_at_ms - b.due_at_ms || a.timer_id.localeCompare(b.timer_id));
+    const timerStore = tx.objectStore("timers");
+    let due;
+    if (timerStore.indexNames.contains("by_status_due")) {
+      // Why not bump DB_SCHEMA_VERSION: by_status_due already exists since v1/v4;
+      // the else branch preserves compatibility only if a legacy DB lacks the index.
+      const range = IDBKeyRange.bound(["pending", -Infinity], ["pending", nowMs]);
+      due = await reqPromise(timerStore.index("by_status_due").getAll(range));
+    } else {
+      const all = await reqPromise(timerStore.getAll());
+      due = all.filter((t) => t.status === "pending" && t.due_at_ms <= nowMs);
+    }
+    return due.sort(compareDueTimers);
   }
 
   async getReceipt(instanceId, commandId) {
@@ -965,13 +977,13 @@ export class IndexedDbBpmsStore {
     const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(instanceId));
     for (const k of oldWorkKeys) workStore.delete(k);
     for (const item of nextInstance.work_items) {
-      workStore.put({ ...item, key: `${instanceId}::${item.activation_id}` });
+      workStore.put({ ...item, instance_id: instanceId, key: `${instanceId}::${item.activation_id}` });
     }
 
     const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(instanceId));
     for (const k of oldTimerKeys) timerStore.delete(k);
     for (const tmr of nextInstance.timers) {
-      timerStore.put({ ...tmr, key: `${instanceId}::${tmr.timer_id}` });
+      timerStore.put({ ...tmr, instance_id: instanceId, key: `${instanceId}::${tmr.timer_id}` });
     }
 
     if (journalEntry) {

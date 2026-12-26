@@ -922,6 +922,167 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(tabBReplay.replayed, true);
     assert.equal(tabBReplay.rev, 1);
 
+    // Race 8 (Round 10): Real-browser Chromium IndexedDB by_status_due range-scan measurement
+    // + 2-tab concurrent tickDueTimers race with 200 future timers
+    const r8BrowserCheck = await (async () => {
+      const r8Db = `${dbName}_r8_due`;
+      const r8Ch = `ch_${r8Db}`;
+      const baseNow = 1_970_000_000_000;
+      const seedRes = await tabA.evaluate(
+        async ({ r8Db, r8Ch, baseNow }) => {
+          const store = new window.__bpms.IndexedDbBpmsStore({ dbName: r8Db, channelName: r8Ch });
+          try {
+            let now = baseNow;
+            const rt = new window.__bpms.BpmsRuntime({ store, clock: () => now });
+            const dep = await rt.deployDefinition({ xml: window.__bpms.LIBRARY_BATCH_RESERVATION_XML });
+            const st = await rt.startInstance({
+              definitionVersionId: dep.definition.definitionVersionId,
+              instanceId: "inst-r8-due",
+              commandId: "cmd-r8-start",
+              actor: "patron-r8",
+            });
+            let inst = st.instance;
+            const steps = [
+              { actor: "patron-r8", actorRole: "patron", input: { patronCardNo: "M-8", bookTitle: "R10 Browser", pickupBranch: "中央館" } },
+              { actor: "counter-r8", actorRole: "library.counter", input: { reviewDecision: "accept", revisionReason: "" } },
+              { actor: "upper-r8", actorRole: "library.upper", input: { upperVolumeReady: true, upperShelfCode: "U8", upperNote: "" } },
+              { actor: "lower-r8", actorRole: "library.lower", input: { lowerVolumeReady: true, lowerShelfCode: "L8", lowerNote: "" } },
+            ];
+            for (let i = 0; i < steps.length; i++) {
+              const open = inst.work_items.find((w) => w.status === "open");
+              const r = await rt.completeWorkItem({
+                instanceId: "inst-r8-due",
+                activationId: open.activation_id,
+                actor: steps[i].actor,
+                actorRole: steps[i].actorRole,
+                input: steps[i].input,
+                commandId: `cmd-r8-s${i}`,
+              });
+              inst = r.instance;
+            }
+            const rawDb = await store.open();
+            await new Promise((resolve, reject) => {
+              const tx = rawDb.transaction(["timers"], "readwrite");
+              const ts = tx.objectStore("timers");
+              for (let i = 0; i < 200; i++) {
+                ts.put({
+                  key: `fut-${i}::tmr-${i}`,
+                  instance_id: `fut-${i}`,
+                  timer_id: `tmr-${i}`,
+                  step_key: `sk-fut-${i}`,
+                  node_id: "waitTimer",
+                  status: "pending",
+                  due_at_ms: baseNow + 600_000 + i * 1000,
+                });
+              }
+              tx.oncomplete = resolve;
+              tx.onerror = () => reject(tx.error);
+            });
+
+            // Spy on real Chromium IndexedDB store vs index reads
+            const origStoreGetAll = IDBObjectStore.prototype.getAll;
+            const origIndexGetAll = IDBIndex.prototype.getAll;
+            let storeGetAllCalls = 0;
+            let indexGetAllCalls = 0;
+            let rowsFetched = 0;
+            IDBObjectStore.prototype.getAll = function (...args) {
+              const req = origStoreGetAll.apply(this, args);
+              if (this.name === "timers") {
+                storeGetAllCalls += 1;
+                req.addEventListener("success", () => {
+                  if (Array.isArray(req.result)) rowsFetched += req.result.length;
+                });
+              }
+              return req;
+            };
+            IDBIndex.prototype.getAll = function (...args) {
+              const req = origIndexGetAll.apply(this, args);
+              if (this.objectStore?.name === "timers" && this.name === "by_status_due") {
+                indexGetAllCalls += 1;
+                req.addEventListener("success", () => {
+                  if (Array.isArray(req.result)) rowsFetched += req.result.length;
+                });
+              }
+              return req;
+            };
+
+            try {
+              const t0 = performance.now();
+              const futureOnly = await store.listPendingTimers(baseNow);
+              const futureMs = performance.now() - t0;
+              const futureStats = { storeGetAllCalls, indexGetAllCalls, rowsFetched, returned: futureOnly.length, ms: Math.round(futureMs * 1000) / 1000 };
+
+              storeGetAllCalls = 0;
+              indexGetAllCalls = 0;
+              rowsFetched = 0;
+              const dueTime = baseNow + 15_000;
+              const t1 = performance.now();
+              const dueOne = await store.listPendingTimers(dueTime);
+              const dueMs = performance.now() - t1;
+              const dueStats = { storeGetAllCalls, indexGetAllCalls, rowsFetched, returned: dueOne.length, ms: Math.round(dueMs * 1000) / 1000 };
+
+              return { futureStats, dueStats, dueTime };
+            } finally {
+              IDBObjectStore.prototype.getAll = origStoreGetAll;
+              IDBIndex.prototype.getAll = origIndexGetAll;
+            }
+          } finally {
+            await store.close();
+          }
+        },
+        { r8Db, r8Ch, baseNow },
+      );
+
+      // 2-tab concurrent tickDueTimers on r8Db
+      const [r8TickA, r8TickB] = await Promise.all([
+        tabA.evaluate(
+          async ({ r8Db, r8Ch, dueTime }) => {
+            const s = new window.__bpms.IndexedDbBpmsStore({ dbName: r8Db, channelName: r8Ch });
+            try {
+              const rt = new window.__bpms.BpmsRuntime({ store: s, clock: () => dueTime });
+              return await rt.tickDueTimers();
+            } finally {
+              await s.close();
+            }
+          },
+          { r8Db, r8Ch, dueTime: seedRes.dueTime },
+        ),
+        tabB.evaluate(
+          async ({ r8Db, r8Ch, dueTime }) => {
+            const s = new window.__bpms.IndexedDbBpmsStore({ dbName: r8Db, channelName: r8Ch });
+            try {
+              const rt = new window.__bpms.BpmsRuntime({ store: s, clock: () => dueTime });
+              return await rt.tickDueTimers();
+            } finally {
+              await s.close();
+            }
+          },
+          { r8Db, r8Ch, dueTime: seedRes.dueTime },
+        ),
+      ]);
+
+      await tabA.evaluate((name) => {
+        try { indexedDB.deleteDatabase(name); } catch { /* ignore */ }
+      }, r8Db);
+
+      return {
+        futureStats: seedRes.futureStats,
+        dueStats: seedRes.dueStats,
+        firedA: r8TickA.fired.length,
+        firedB: r8TickB.fired.length,
+      };
+    })();
+    assert.equal(r8BrowserCheck.futureStats.storeGetAllCalls, 0, "Chromium IDB future-only must not call timers.getAll()");
+    assert.equal(r8BrowserCheck.futureStats.indexGetAllCalls, 1, "Chromium IDB future-only must query by_status_due");
+    assert.equal(r8BrowserCheck.futureStats.rowsFetched, 0, "Chromium IDB future-only must fetch 0 rows");
+    assert.equal(r8BrowserCheck.futureStats.returned, 0);
+    assert.equal(r8BrowserCheck.dueStats.storeGetAllCalls, 0, "Chromium IDB due-1 must not call timers.getAll()");
+    assert.equal(r8BrowserCheck.dueStats.indexGetAllCalls, 1, "Chromium IDB due-1 must query by_status_due");
+    assert.equal(r8BrowserCheck.dueStats.rowsFetched, 1, "Chromium IDB due-1 must fetch exactly 1 row");
+    assert.equal(r8BrowserCheck.dueStats.returned, 1);
+    assert.equal(r8BrowserCheck.firedA + r8BrowserCheck.firedB, 1, "2-tab concurrent tickDueTimers must fire exactly once");
+    console.log("R10_BROWSER_IDB_JSON=" + JSON.stringify(r8BrowserCheck));
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 

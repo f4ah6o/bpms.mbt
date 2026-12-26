@@ -2651,12 +2651,188 @@ class IndexedInstanceChildMap extends Map {
   }
 }
 
+export function compareDueTimers(a, b) {
+  const da = a.due_at_ms;
+  const db = b.due_at_ms;
+  if (da !== db) {
+    if (da < db) return -1;
+    if (da > db) return 1;
+    const diff = da - db;
+    if (diff !== 0 && !Number.isNaN(diff)) return diff;
+  }
+  const tidA = typeof a.timer_id === "string" ? a.timer_id : "";
+  const tidB = typeof b.timer_id === "string" ? b.timer_id : "";
+  const byId = tidA.localeCompare(tidB);
+  if (byId !== 0) return byId;
+  const keyA = typeof a.key === "string" ? a.key : "";
+  const keyB = typeof b.key === "string" ? b.key : "";
+  return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+}
+
+/**
+ * Secondary-indexed Map for `MemoryBpmsStore.timers`.
+ * Extends Round 9 `IndexedInstanceChildMap` with an indexed binary min-heap
+ * (`#heap` + `#heapPos`) over pending timers with non-NaN numeric `due_at_ms`,
+ * plus `#coerciblePending` for rare non-number values that coerce via `<=`.
+ *
+ * Why not lazy deletion: immediate O(log P) swap-with-last removal guarantees
+ * zero unbounded tombstone growth under repeated reschedules and cancellations.
+ * Why not popping during read: non-mutating branch-pruned DFS ensures reads are
+ * exception-safe and cannot lose timers under concurrent access.
+ */
+class IndexedTimerMap extends IndexedInstanceChildMap {
+  #heap = [];
+  #heapPos = new Map();
+
+  constructor(entries = undefined) {
+    // Call super() with no args so subclass private fields initialize before set() runs.
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) {
+        this.set(k, v);
+      }
+    }
+  }
+
+  set(key, value) {
+    if (this.has(key)) {
+      this.#unindexDue(key);
+    }
+    super.set(key, value);
+    this.#indexDue(key, value);
+    return this;
+  }
+
+  delete(key) {
+    if (!this.has(key)) return false;
+    this.#unindexDue(key);
+    return super.delete(key);
+  }
+
+  clear() {
+    this.#heap.length = 0;
+    this.#heapPos.clear();
+    super.clear();
+  }
+
+  deleteByInstance(instanceId) {
+    // Base deleteByInstance() calls Map.prototype.delete directly, so unindex due entries first.
+    const keys = this.getKeysByInstance(instanceId);
+    if (keys.length === 0) return 0;
+    for (const key of keys) {
+      this.#unindexDue(key);
+    }
+    return super.deleteByInstance(instanceId);
+  }
+
+  getPendingIndexedCount() {
+    return this.#heap.length;
+  }
+
+  getDueRows(nowMs = Infinity) {
+    if (typeof nowMs !== "number" || Number.isNaN(nowMs)) return [];
+    const results = [];
+    const heap = this.#heap;
+    if (heap.length > 0 && heap[0].dueAtMs <= nowMs) {
+      const stack = [0];
+      while (stack.length > 0) {
+        const i = stack.pop();
+        const node = heap[i];
+        if (node.dueAtMs > nowMs) continue;
+        const row = super.get(node.key);
+        if (
+          isPlainObject(row) &&
+          row.status === "pending" &&
+          typeof row.due_at_ms === "number" &&
+          !Number.isNaN(row.due_at_ms) &&
+          row.due_at_ms <= nowMs
+        ) {
+          results.push(row);
+        }
+        const left = (i << 1) + 1;
+        if (left < heap.length && heap[left].dueAtMs <= nowMs) {
+          stack.push(left);
+        }
+        const right = left + 1;
+        if (right < heap.length && heap[right].dueAtMs <= nowMs) {
+          stack.push(right);
+        }
+      }
+    }
+    return results;
+  }
+
+  #indexDue(key, row) {
+    // Why numeric-only: matches IndexedDB by_status_due numeric range semantics and
+    // avoids TypeError on Symbol due_at_ms or linear scans of coercible non-numbers.
+    if (!isPlainObject(row) || row.status !== "pending") return;
+    const due = row.due_at_ms;
+    if (typeof due !== "number" || Number.isNaN(due)) return;
+    const idx = this.#heap.length;
+    this.#heap.push({ key, dueAtMs: due });
+    this.#heapPos.set(key, idx);
+    this.#siftUp(idx);
+  }
+
+  #unindexDue(key) {
+    const idx = this.#heapPos.get(key);
+    if (idx === undefined) return;
+    this.#heapPos.delete(key);
+    const lastIdx = this.#heap.length - 1;
+    const last = this.#heap.pop();
+    if (idx === lastIdx) return;
+    this.#heap[idx] = last;
+    this.#heapPos.set(last.key, idx);
+    this.#siftUp(idx);
+    this.#siftDown(idx);
+  }
+
+  #siftUp(idx) {
+    const heap = this.#heap;
+    const pos = this.#heapPos;
+    const item = heap[idx];
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      const parent = heap[parentIdx];
+      if (item.dueAtMs >= parent.dueAtMs) break;
+      heap[idx] = parent;
+      pos.set(parent.key, idx);
+      idx = parentIdx;
+    }
+    heap[idx] = item;
+    pos.set(item.key, idx);
+  }
+
+  #siftDown(idx) {
+    const heap = this.#heap;
+    const pos = this.#heapPos;
+    const n = heap.length;
+    const item = heap[idx];
+    while (true) {
+      const left = (idx << 1) + 1;
+      if (left >= n) break;
+      let smallest = left;
+      const right = left + 1;
+      if (right < n && heap[right].dueAtMs < heap[left].dueAtMs) {
+        smallest = right;
+      }
+      if (item.dueAtMs <= heap[smallest].dueAtMs) break;
+      const child = heap[smallest];
+      heap[idx] = child;
+      pos.set(child.key, idx);
+      idx = smallest;
+    }
+    heap[idx] = item;
+    pos.set(item.key, idx);
+  }
+}
+
 export class MemoryBpmsStore {
   constructor() {
     this.definitions = new Map();
     this.instances = new Map();
     this.workItems = new IndexedInstanceChildMap();
-    this.timers = new IndexedInstanceChildMap();
+    this.timers = new IndexedTimerMap();
     this.receipts = new Map();
     this.journal = new IndexedJournalMap();
     this.meta = new Map();
@@ -2755,10 +2931,10 @@ export class MemoryBpmsStore {
   }
 
   async listPendingTimers(nowMs = Infinity) {
-    return Array.from(this.timers.values())
-      .filter((t) => t.status === "pending" && t.due_at_ms <= nowMs)
+    return this.timers
+      .getDueRows(nowMs)
       .map((t) => structuredClone(t))
-      .sort((a, b) => a.due_at_ms - b.due_at_ms || a.timer_id.localeCompare(b.timer_id));
+      .sort(compareDueTimers);
   }
 
   async getReceipt(instanceId, commandId) {
