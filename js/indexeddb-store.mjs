@@ -39,6 +39,7 @@ import {
   resolveLegacyDigestSet,
   sha256HexUtf8,
   summarizeArchivedEntries,
+  validateReceiptResponseConsistency,
 } from "./store-contract.mjs";
 
 function reqPromise(req) {
@@ -665,6 +666,31 @@ export class IndexedDbBpmsStore {
     return matchesReceiptIdentity(rec, instanceId, commandId) ? rec : null;
   }
 
+  async getReceiptWithContext(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return { receipt: null, instance: null, journal: [] };
+    }
+    const db = await this.open();
+    const tx = db.transaction(["receipts", "instances", "journal"], "readonly");
+    const done = txDone(tx);
+    const [rawReceipt, inst, journal] = await Promise.all([
+      reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId))),
+      reqPromise(tx.objectStore("instances").get(instanceId)),
+      reqPromise(tx.objectStore("journal").index("by_instance").getAll(instanceId)),
+    ]);
+    await done;
+    return {
+      receipt: matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null,
+      instance: inst ?? null,
+      journal: Array.isArray(journal) ? journal : [],
+    };
+  }
+
   async getReceiptWithInstance(instanceId, commandId) {
     if (
       typeof instanceId !== "string" ||
@@ -742,7 +768,10 @@ export class IndexedDbBpmsStore {
         };
       }
       done.catch(() => {});
-      const currentForReplay = await reqPromise(instStore.get(instanceId));
+      const [currentForReplay, instJournal] = await Promise.all([
+        reqPromise(instStore.get(instanceId)),
+        reqPromise(journalStore.index("by_instance").getAll(instanceId)),
+      ]);
       await done;
       if (!currentForReplay) {
         return {
@@ -751,12 +780,28 @@ export class IndexedDbBpmsStore {
           error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
           diagnostics: [
             {
+              store: "receipts",
               code: "orphan-receipt-conflict",
               instanceId,
               commandId,
+              field: "instanceId",
               reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
             },
           ],
+        };
+      }
+      const resCheck = validateReceiptResponseConsistency(
+        existingReceipt,
+        currentForReplay,
+        Array.isArray(instJournal) ? instJournal : [],
+        { storeName: "receipts", requireInstance: false },
+      );
+      if (!resCheck.ok) {
+        return {
+          ok: false,
+          error_code: "receipt-response-conflict",
+          error_message: resCheck.diagnostics.map((d) => d.reason).join("; "),
+          diagnostics: resCheck.diagnostics,
         };
       }
       return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };

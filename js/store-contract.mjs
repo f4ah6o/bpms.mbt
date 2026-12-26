@@ -798,6 +798,7 @@ function createInvalidBackupInspection(
     conflicts = [],
     missingReferences = [],
     definitionDiagnostics = [],
+    receiptDiagnostics = [],
     versionCollisions = [],
   } = {},
 ) {
@@ -813,9 +814,220 @@ function createInvalidBackupInspection(
     conflicts,
     missingReferences,
     definitionDiagnostics,
+    receiptDiagnostics,
     versionCollisions,
     plan: null,
   };
+}
+
+const RUNTIME_SNAPSHOT_MARKER_KEYS = [
+  "status",
+  "work_items",
+  "timers",
+  "tokens",
+  "active_nodes",
+  "variables",
+];
+
+/**
+ * Shared pure consistency validator for a saved command receipt's `response` against its
+ * associated parent `instance` and retained `journal` entries.
+ *
+ * Contract across supported formats:
+ * - `receipt.response` must be a plain object.
+ * - Runtime responses (`response.instance` present, or `requireInstance: true`, or runtime
+ *   envelope carrying `transitions`):
+ *   - `response.instance` must be a plain object.
+ *   - `response.instance.instance_id` must be a non-empty string matching both `receipt.instanceId`
+ *     and `parentInstance.instance_id`.
+ *   - `response.instance.definition_version_id`, when present (or when `response.instance` is a
+ *     runtime snapshot carrying runtime fields while `parentInstance.definition_version_id` is set),
+ *     must be a non-empty string matching `parentInstance.definition_version_id`.
+ *     Minimal legacy receipts `{ instance: { instance_id, revision }, transitions: [] }` that omit
+ *     runtime snapshot fields remain backward-compatible when `definition_version_id` is omitted.
+ *   - `response.instance.revision` must be a safe non-negative integer `<= parentInstance.revision`
+ *     (never future, never non-integer/negative; older historical revisions are preserved).
+ *   - When `journalEntries` contains a unique entry matching `(receipt.instanceId, receipt.commandId)`
+ *     with a valid safe integer `revision`, `response.instance.revision` must equal that journal revision.
+ * - Store-direct custom responses (no `instance`, no `transitions`, `requireInstance: false`):
+ *   - Allowed unless top-level `response.instanceId` / `response.commandId` contradicts the receipt.
+ *
+ * Diagnostics never include response variables, payloads, or PII.
+ */
+export function validateReceiptResponseConsistency(
+  receipt,
+  parentInstance,
+  journalEntries = [],
+  { storeName = "receipts", requireInstance = false } = {},
+) {
+  const diagnostics = [];
+  const receiptInstanceId = typeof receipt?.instanceId === "string" ? receipt.instanceId : "";
+  const receiptCommandId = typeof receipt?.commandId === "string" ? receipt.commandId : "";
+  const parentInstId = typeof parentInstance?.instance_id === "string" ? parentInstance.instance_id : "";
+
+  const pushDiag = (code, field, reason) => {
+    diagnostics.push({
+      store: storeName,
+      instanceId: receiptInstanceId,
+      commandId: receiptCommandId,
+      code,
+      field,
+      reason,
+    });
+  };
+
+  if (!isPlainObject(receipt?.response)) {
+    pushDiag(
+      "receipt-response-invalid",
+      "response",
+      `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has a non-object response`,
+    );
+    return { ok: false, diagnostics };
+  }
+
+  const response = receipt.response;
+  const hasInstanceField = Object.hasOwn(response, "instance");
+
+  if (!hasInstanceField) {
+    if (requireInstance || Object.hasOwn(response, "transitions")) {
+      pushDiag(
+        "receipt-response-instance-missing",
+        "response.instance",
+        `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" is missing response.instance`,
+      );
+      return { ok: false, diagnostics };
+    }
+    // Store-direct custom response (without `instance` or `transitions`): validate explicit IDs if present
+    if (
+      typeof response.instanceId === "string" &&
+      response.instanceId.length > 0 &&
+      response.instanceId !== receiptInstanceId
+    ) {
+      pushDiag(
+        "receipt-response-instance-mismatch",
+        "response.instanceId",
+        `Receipt response.instanceId "${response.instanceId}" does not match receipt instance "${receiptInstanceId}"`,
+      );
+    }
+    if (
+      typeof response.commandId === "string" &&
+      response.commandId.length > 0 &&
+      response.commandId !== receiptCommandId
+    ) {
+      pushDiag(
+        "receipt-response-command-mismatch",
+        "response.commandId",
+        `Receipt response.commandId "${response.commandId}" does not match receipt command "${receiptCommandId}"`,
+      );
+    }
+    return { ok: diagnostics.length === 0, diagnostics };
+  }
+
+  const respInst = response.instance;
+  if (!isPlainObject(respInst)) {
+    pushDiag(
+      "receipt-response-invalid",
+      "response.instance",
+      `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has a non-object response.instance`,
+    );
+    return { ok: false, diagnostics };
+  }
+
+  // 1. instance_id must be present and match both receipt and parent instance
+  if (typeof respInst.instance_id !== "string" || respInst.instance_id.length === 0) {
+    pushDiag(
+      "receipt-response-instance-missing",
+      "response.instance.instance_id",
+      `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" is missing response.instance.instance_id`,
+    );
+  } else if (
+    respInst.instance_id !== receiptInstanceId ||
+    (parentInstId.length > 0 && respInst.instance_id !== parentInstId)
+  ) {
+    pushDiag(
+      "receipt-response-instance-mismatch",
+      "response.instance.instance_id",
+      `Receipt response.instance.instance_id "${respInst.instance_id}" does not match parent instance "${parentInstId || receiptInstanceId}"`,
+    );
+  }
+
+  // 2. definition_version_id must match parent's pinned definition when present or on runtime snapshots
+  const parentDefId =
+    typeof parentInstance?.definition_version_id === "string" &&
+    parentInstance.definition_version_id.length > 0
+      ? parentInstance.definition_version_id
+      : null;
+  const isRuntimeSnapshot = RUNTIME_SNAPSHOT_MARKER_KEYS.some((k) => Object.hasOwn(respInst, k));
+
+  if (Object.hasOwn(respInst, "definition_version_id")) {
+    if (typeof respInst.definition_version_id !== "string" || respInst.definition_version_id.length === 0) {
+      pushDiag(
+        "receipt-response-definition-invalid",
+        "response.instance.definition_version_id",
+        `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has invalid response.instance.definition_version_id`,
+      );
+    } else if (parentDefId && respInst.definition_version_id !== parentDefId) {
+      pushDiag(
+        "receipt-response-definition-mismatch",
+        "response.instance.definition_version_id",
+        `Receipt response.instance.definition_version_id "${respInst.definition_version_id}" does not match parent definition "${parentDefId}"`,
+      );
+    }
+  } else if (parentDefId && isRuntimeSnapshot) {
+    pushDiag(
+      "receipt-response-definition-missing",
+      "response.instance.definition_version_id",
+      `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" is missing response.instance.definition_version_id`,
+    );
+  }
+
+  // 3. revision must be a safe non-negative integer <= parentInstance.revision,
+  //    and match unique journal entry revision when retained journal matches (instanceId, commandId)
+  if (
+    typeof respInst.revision !== "number" ||
+    !Number.isSafeInteger(respInst.revision) ||
+    respInst.revision < 0
+  ) {
+    pushDiag(
+      "receipt-response-revision-invalid",
+      "response.instance.revision",
+      `Receipt for command "${receiptCommandId}" on instance "${receiptInstanceId}" has invalid response.instance.revision`,
+    );
+  } else {
+    const parentRev = parentInstance?.revision;
+    if (
+      typeof parentRev === "number" &&
+      Number.isSafeInteger(parentRev) &&
+      parentRev >= 0 &&
+      respInst.revision > parentRev
+    ) {
+      pushDiag(
+        "receipt-response-revision-future",
+        "response.instance.revision",
+        `Receipt response.instance.revision (${respInst.revision}) exceeds parent instance revision (${parentRev})`,
+      );
+    } else if (Array.isArray(journalEntries) && journalEntries.length > 0 && receiptCommandId.length > 0) {
+      const matchingJournal = journalEntries.filter(
+        (j) =>
+          isPlainObject(j) &&
+          j.instance_id === receiptInstanceId &&
+          typeof j.command_id === "string" &&
+          j.command_id === receiptCommandId,
+      );
+      if (matchingJournal.length === 1) {
+        const jRev = matchingJournal[0].revision;
+        if (typeof jRev === "number" && Number.isSafeInteger(jRev) && jRev >= 0 && respInst.revision !== jRev) {
+          pushDiag(
+            "receipt-response-journal-mismatch",
+            "response.instance.revision",
+            `Receipt response.instance.revision (${respInst.revision}) disagrees with journal revision (${jRev}) for command "${receiptCommandId}"`,
+          );
+        }
+      }
+    }
+  }
+
+  return { ok: diagnostics.length === 0, diagnostics };
 }
 
 /**
@@ -1276,6 +1488,7 @@ export async function inspectBackupBundle(
   const conflicts = [];
   const missingReferences = [];
   const definitionDiagnostics = [];
+  const receiptDiagnostics = [];
   const versionCollisions = [];
 
   if (!isPlainObject(rawBundle)) {
@@ -1349,6 +1562,7 @@ export async function inspectBackupBundle(
       conflicts,
       missingReferences,
       definitionDiagnostics,
+      receiptDiagnostics,
       plan: null,
     };
   }
@@ -1486,6 +1700,7 @@ export async function inspectBackupBundle(
       conflicts,
       missingReferences,
       definitionDiagnostics,
+      receiptDiagnostics,
       plan: null,
     };
   }
@@ -1603,6 +1818,49 @@ export async function inspectBackupBundle(
       conflicts,
       missingReferences,
       definitionDiagnostics,
+      receiptDiagnostics,
+      versionCollisions,
+    });
+  }
+
+  // Enforce saved receipt response consistency against each active receipt's parent instance
+  // and uniquely matching active journal entry before conflict resolution or any store write.
+  const activeInstanceById = new Map();
+  for (const inst of classification.activeRecords.instances) {
+    const instId = getRecordPrimaryKey("instances", inst);
+    if (instId) activeInstanceById.set(instId, inst);
+  }
+  const activeJournalByInstId = new Map();
+  for (const entry of classification.activeRecords.journal) {
+    if (typeof entry?.instance_id === "string" && entry.instance_id.length > 0) {
+      const list = activeJournalByInstId.get(entry.instance_id) ?? [];
+      list.push(entry);
+      activeJournalByInstId.set(entry.instance_id, list);
+    }
+  }
+  for (const rec of classification.activeRecords.receipts) {
+    const parentInst = activeInstanceById.get(rec.instanceId) ?? null;
+    const instJournal = activeJournalByInstId.get(rec.instanceId) ?? [];
+    const resCheck = validateReceiptResponseConsistency(rec, parentInst, instJournal, {
+      storeName: "receipts",
+      requireInstance: false,
+    });
+    if (!resCheck.ok) {
+      receiptDiagnostics.push(...resCheck.diagnostics);
+      for (const diag of resCheck.diagnostics) {
+        errors.push(diag.reason);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return createInvalidBackupInspection(errors, {
+      format: bundle.format,
+      warnings,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      receiptDiagnostics,
       versionCollisions,
     });
   }
@@ -1959,6 +2217,7 @@ export async function inspectBackupBundle(
     conflicts,
     missingReferences,
     definitionDiagnostics,
+    receiptDiagnostics,
     versionCollisions,
     plan: {
       activeUpserts,
@@ -2101,6 +2360,34 @@ export class MemoryBpmsStore {
       return structuredClone(legacyRec);
     }
     return null;
+  }
+
+  async getReceiptWithContext(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return { receipt: null, instance: null, journal: [] };
+    }
+    const key = makeReceiptKey(instanceId, commandId);
+    const rec = this.receipts.get(key);
+    const legacyRec = this.receipts.get(`${instanceId}::${commandId}`);
+    const matchedReceipt = matchesReceiptIdentity(rec, instanceId, commandId)
+      ? rec
+      : matchesReceiptIdentity(legacyRec, instanceId, commandId)
+        ? legacyRec
+        : null;
+    const inst = this.instances.get(instanceId) ?? null;
+    const journal = Array.from(this.journal.values())
+      .filter((j) => j.instance_id === instanceId)
+      .map((j) => structuredClone(j));
+    return {
+      receipt: matchedReceipt ? structuredClone(matchedReceipt) : null,
+      instance: inst ? structuredClone(inst) : null,
+      journal,
+    };
   }
 
   async getReceiptWithInstance(instanceId, commandId) {
@@ -2342,12 +2629,27 @@ export class MemoryBpmsStore {
           error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
           diagnostics: [
             {
+              store: "receipts",
               code: "orphan-receipt-conflict",
               instanceId,
               commandId,
+              field: "instanceId",
               reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
             },
           ],
+        };
+      }
+      const instJournal = Array.from(this.journal.values()).filter((j) => j.instance_id === instanceId);
+      const resCheck = validateReceiptResponseConsistency(existingReceipt, currentForReplay, instJournal, {
+        storeName: "receipts",
+        requireInstance: false,
+      });
+      if (!resCheck.ok) {
+        return {
+          ok: false,
+          error_code: "receipt-response-conflict",
+          error_message: resCheck.diagnostics.map((d) => d.reason).join("; "),
+          diagnostics: resCheck.diagnostics,
         };
       }
       return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };

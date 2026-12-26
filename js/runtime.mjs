@@ -9,20 +9,34 @@ import { bpms_invoke } from "../dist/bpms_core.mjs";
 import { inspectBpmnXml } from "./bpmn-parser.mjs";
 import { evaluateXorConditions } from "./feel-adapter.mjs";
 import { FORM_REGISTRY } from "./examples.mjs";
-import { hashCommandPayload, hashPayload, matchesReceiptPayloadHash, MemoryBpmsStore, sha256HexUtf8 } from "./store-contract.mjs";
+import {
+  hashCommandPayload,
+  hashPayload,
+  matchesReceiptPayloadHash,
+  MemoryBpmsStore,
+  sha256HexUtf8,
+  validateReceiptResponseConsistency,
+} from "./store-contract.mjs";
 
 function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
 }
 
-async function readReceiptAndInstance(store, instanceId, commandId) {
+async function readReceiptWithContext(store, instanceId, commandId) {
+  if (typeof store.getReceiptWithContext === "function") {
+    return store.getReceiptWithContext(instanceId, commandId);
+  }
   if (typeof store.getReceiptWithInstance === "function") {
-    return store.getReceiptWithInstance(instanceId, commandId);
+    const { receipt, instance } = await store.getReceiptWithInstance(instanceId, commandId);
+    const journal =
+      receipt && typeof store.getJournal === "function" ? await store.getJournal(instanceId) : [];
+    return { receipt, instance, journal };
   }
   const receipt = await store.getReceipt(instanceId, commandId);
-  if (!receipt) return { receipt: null, instance: null };
+  if (!receipt) return { receipt: null, instance: null, journal: [] };
   const instance = await store.getInstance(instanceId);
-  return { receipt, instance };
+  const journal = typeof store.getJournal === "function" ? await store.getJournal(instanceId) : [];
+  return { receipt, instance, journal };
 }
 
 function resolveExistingReceiptReplay(
@@ -30,6 +44,7 @@ function resolveExistingReceiptReplay(
   commandId,
   existingReceipt,
   existingInst,
+  journalEntries,
   payloadHash,
   legacyPayloadHash,
 ) {
@@ -48,12 +63,28 @@ function resolveExistingReceiptReplay(
         error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
         diagnostics: [
           {
+            store: "receipts",
             code: "orphan-receipt-conflict",
             instanceId,
             commandId,
+            field: "instanceId",
             reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
           },
         ],
+      };
+    }
+    const resCheck = validateReceiptResponseConsistency(
+      existingReceipt,
+      existingInst,
+      journalEntries,
+      { storeName: "receipts", requireInstance: true },
+    );
+    if (!resCheck.ok) {
+      return {
+        ok: false,
+        error_code: "receipt-response-conflict",
+        error_message: resCheck.diagnostics.map((d) => d.reason).join("; "),
+        diagnostics: resCheck.diagnostics,
       };
     }
     return { ...structuredClone(existingReceipt.response), ok: true, replayed: true };
@@ -435,17 +466,18 @@ export class BpmsRuntime {
     const observedTimeMs = this.clock();
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
-      this.store,
-      instanceId,
-      commandId,
-    );
+    const {
+      receipt: existingReceipt,
+      instance: existingInstForReplay,
+      journal: existingJournalForReplay,
+    } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
         instanceId,
         commandId,
         existingReceipt,
         existingInstForReplay,
+        existingJournalForReplay,
         payloadHash,
         legacyPayloadHash,
       );
@@ -504,17 +536,18 @@ export class BpmsRuntime {
     const commandPayload = deepFreeze({ op: "claim", instanceId, activationId, actor, actorRole });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
-      this.store,
-      instanceId,
-      commandId,
-    );
+    const {
+      receipt: existingReceipt,
+      instance: existingInstForReplay,
+      journal: existingJournalForReplay,
+    } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
         instanceId,
         commandId,
         existingReceipt,
         existingInstForReplay,
+        existingJournalForReplay,
         payloadHash,
         legacyPayloadHash,
       );
@@ -602,17 +635,18 @@ export class BpmsRuntime {
     });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
-      this.store,
-      instanceId,
-      commandId,
-    );
+    const {
+      receipt: existingReceipt,
+      instance: existingInstForReplay,
+      journal: existingJournalForReplay,
+    } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
         instanceId,
         commandId,
         existingReceipt,
         existingInstForReplay,
+        existingJournalForReplay,
         payloadHash,
         legacyPayloadHash,
       );
