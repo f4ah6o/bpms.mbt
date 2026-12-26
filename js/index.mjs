@@ -26,6 +26,7 @@ export {
   parseReceiptKey,
   planReceiptKeyMigration,
   sha256HexUtf8,
+  validateDefinitionIrAgainstXml,
 } from "./store-contract.mjs";
 export { IndexedDbBpmsStore } from "./indexeddb-store.mjs";
 export {

@@ -808,13 +808,15 @@ export class IndexedDbBpmsStore {
   }
 
   async inspectBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller input synchronously before any await
+    const frozenBundle = bundle !== null && typeof bundle === "object" && !Array.isArray(bundle) ? structuredClone(bundle) : bundle;
     const db = await this.open();
     const currentSnapshot = await this._readActiveSnapshot(db);
     const tx = db.transaction(["archivedLegacy"], "readonly");
     const done = txDone(tx);
     const archivedKeys = await reqPromise(tx.objectStore("archivedLegacy").getAllKeys());
     await done;
-    return inspectBackupBundle(bundle, currentSnapshot, {
+    return inspectBackupBundle(frozenBundle, currentSnapshot, {
       currentArchivedKeys: new Set(archivedKeys),
       testLegacyDigests: options.testLegacyDigests,
       conflictPolicy: options.conflictPolicy,
@@ -824,9 +826,12 @@ export class IndexedDbBpmsStore {
   /**
    * Non-destructive, atomic merge restore of `bpms.mbt/backup@1`.
    * Classifies previous-sample records into `archivedLegacy` without clearing active stores,
-   * re-verifying the live snapshot fingerprint inside the write transaction to avoid TOCTOU races.
+   * validates stored definition IRs against canonical XML strictly outside the write transaction,
+   * and re-verifies the live snapshot fingerprint inside the write transaction to avoid TOCTOU races.
    */
   async importBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller input synchronously before any await or retry
+    const frozenBundle = bundle !== null && typeof bundle === "object" && !Array.isArray(bundle) ? structuredClone(bundle) : bundle;
     const db = await this.open();
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -837,7 +842,7 @@ export class IndexedDbBpmsStore {
       const archivedKeys = await reqPromise(archTx.objectStore("archivedLegacy").getAllKeys());
       await archDone;
 
-      const inspection = await inspectBackupBundle(bundle, currentSnapshot, {
+      const inspection = await inspectBackupBundle(frozenBundle, currentSnapshot, {
         currentArchivedKeys: new Set(archivedKeys),
         testLegacyDigests: options.testLegacyDigests,
         conflictPolicy: options.conflictPolicy,

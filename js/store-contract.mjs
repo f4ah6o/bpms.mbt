@@ -2,6 +2,7 @@
  * Shared atomic storage contract, neutral constants, raw UTF-8 SHA-256 classification,
  * safe backup@1 validation/merge, and MemoryBpmsStore reference implementation.
  */
+import { SUPPORTED_IR_VERSION, inspectBpmnXml } from "./bpmn-parser.mjs";
 
 export const PRODUCTION_DB_NAME = "bpms_mbt_v1";
 export const DB_SCHEMA_VERSION = 3;
@@ -789,11 +790,312 @@ export function buildLegacyArchiveExport(entries, exportedAtMs = Date.now()) {
 }
 
 /**
+ * Verifies an active (executable) backup definition's stored `ir`, `digest`, and
+ * `xmlDigest` against canonical BPMN XML re-exported via `@f12o/bpmn` using the
+ * explicit `processId`.
+ *
+ * - Rejects execution-semantic mismatches (`process_id`, `is_executable`,
+ *   `expression_language`, node IDs/kinds/candidate_role/form_ref/default_flow/timer_duration_ms,
+ *   flow IDs/source/target/condition_expr/condition_language/is_default), unknown IR
+ *   schema versions, malformed/ambiguous XML, and XML/digest mismatches.
+ * - Allows display-only / normalizable differences (`ir.name`, `node.name`, array order,
+ *   trimmed `condition_expr` whitespace) without silently rewriting valid stored IRs.
+ * - Uniquely recovers omitted legacy IR fields (`ir_version`, `condition_language`,
+ *   document-level `expression_language`) from the canonical XML when unambiguous.
+ */
+export function validateDefinitionIrAgainstXml(def, actualDigest) {
+  const defId = def?.definitionVersionId ?? "";
+  const diagnostics = [];
+  const pushDiag = (code, elementId, reason) => {
+    diagnostics.push({
+      definitionVersionId: defId,
+      element_id: elementId ?? "",
+      code,
+      reason,
+    });
+  };
+
+  if (def.digest !== undefined) {
+    if (typeof def.digest !== "string" || def.digest.trim().toLowerCase() !== actualDigest) {
+      pushDiag(
+        "xml-digest-mismatch",
+        def.processId ?? "",
+        `Definition "${defId}" stored digest does not match raw UTF-8 SHA-256 of xml`,
+      );
+    }
+  }
+  if (def.xmlDigest !== undefined) {
+    if (typeof def.xmlDigest !== "string" || def.xmlDigest.trim().toLowerCase() !== actualDigest) {
+      pushDiag(
+        "xml-digest-mismatch",
+        def.processId ?? "",
+        `Definition "${defId}" stored xmlDigest does not match raw UTF-8 SHA-256 of xml`,
+      );
+    }
+  }
+
+  const explicitProcessId =
+    typeof def.processId === "string" && def.processId.trim().length > 0 ? def.processId.trim() : null;
+  const inspected = inspectBpmnXml(def.xml, explicitProcessId ? { processId: explicitProcessId } : {});
+  if (!inspected.ok) {
+    for (const d of inspected.bpmnDiagnostics ?? []) {
+      pushDiag(
+        d.code ?? "invalid-bpmn-xml",
+        d.element_id ?? "",
+        `Definition "${defId}": ${d.reason ?? "Failed to validate BPMN XML"}`,
+      );
+    }
+    return { ok: false, normalizedDefinition: null, diagnostics };
+  }
+
+  const expectedIr = inspected.ir;
+  if (!isPlainObject(def.ir)) {
+    pushDiag(
+      "invalid-definition-ir",
+      expectedIr.process_id ?? "",
+      `Definition "${defId}" is missing a valid plain-object "ir"`,
+    );
+    return { ok: false, normalizedDefinition: null, diagnostics };
+  }
+
+  const storedIr = def.ir;
+  if (storedIr.ir_version !== undefined && storedIr.ir_version !== SUPPORTED_IR_VERSION) {
+    pushDiag(
+      "unsupported-ir-version",
+      storedIr.process_id ?? "",
+      `Definition "${defId}" has unsupported IR version "${storedIr.ir_version}" (expected "${SUPPORTED_IR_VERSION}")`,
+    );
+  }
+
+  if (typeof storedIr.process_id !== "string" || storedIr.process_id !== expectedIr.process_id) {
+    pushDiag(
+      "ir-process-id-mismatch",
+      typeof storedIr.process_id === "string" ? storedIr.process_id : "",
+      `Definition "${defId}" ir.process_id "${storedIr.process_id}" does not match XML process "${expectedIr.process_id}"`,
+    );
+  }
+
+  if (storedIr.is_executable === false) {
+    pushDiag(
+      "ir-non-executable",
+      expectedIr.process_id ?? "",
+      `Definition "${defId}" ir.is_executable is false for executable XML process "${expectedIr.process_id}"`,
+    );
+  }
+
+  const expectedDocLang =
+    typeof inspected.canonicalIr?.expression_language === "string"
+      ? inspected.canonicalIr.expression_language.trim()
+      : "";
+  if (
+    typeof storedIr.expression_language === "string" &&
+    storedIr.expression_language.trim() !== expectedDocLang
+  ) {
+    pushDiag(
+      "ir-expression-language-mismatch",
+      expectedIr.process_id ?? "",
+      `Definition "${defId}" ir.expression_language "${storedIr.expression_language}" does not match XML expressionLanguage "${expectedDocLang}"`,
+    );
+  }
+  if (
+    isPlainObject(storedIr.canonical_ir) &&
+    typeof storedIr.canonical_ir.expression_language === "string" &&
+    storedIr.canonical_ir.expression_language.trim() !== expectedDocLang
+  ) {
+    pushDiag(
+      "ir-expression-language-mismatch",
+      expectedIr.process_id ?? "",
+      `Definition "${defId}" ir.canonical_ir.expression_language "${storedIr.canonical_ir.expression_language}" does not match XML expressionLanguage "${expectedDocLang}"`,
+    );
+  }
+
+  // Order-independent node semantic verification
+  if (!Array.isArray(storedIr.nodes)) {
+    pushDiag("invalid-definition-ir", expectedIr.process_id ?? "", `Definition "${defId}" ir.nodes must be an array`);
+  } else {
+    const expectedNodes = new Map(expectedIr.nodes.map((n) => [n.id, n]));
+    const storedNodes = new Map();
+    for (let i = 0; i < storedIr.nodes.length; i += 1) {
+      const n = storedIr.nodes[i];
+      if (!isPlainObject(n) || typeof n.id !== "string" || n.id.length === 0) {
+        pushDiag("invalid-ir-node", `nodes[${i}]`, `Definition "${defId}" ir.nodes[${i}] must be an object with non-empty string id`);
+        continue;
+      }
+      if (storedNodes.has(n.id)) {
+        pushDiag("duplicate-ir-node", n.id, `Definition "${defId}" has duplicate IR node "${n.id}"`);
+        continue;
+      }
+      storedNodes.set(n.id, n);
+    }
+    for (const [id, exp] of expectedNodes.entries()) {
+      const got = storedNodes.get(id);
+      if (!got) {
+        pushDiag("ir-node-missing", id, `Definition "${defId}" IR is missing XML node "${id}"`);
+        continue;
+      }
+      if (got.kind !== exp.kind) {
+        pushDiag(
+          "ir-node-kind-mismatch",
+          id,
+          `Definition "${defId}" node "${id}" kind "${got.kind}" disagrees with XML kind "${exp.kind}"`,
+        );
+      }
+      if (got.candidate_role !== undefined && typeof got.candidate_role !== "string") {
+        pushDiag("ir-node-candidate-role-mismatch", id, `Definition "${defId}" node "${id}" candidate_role must be a string`);
+      } else if (String(got.candidate_role ?? "").trim() !== String(exp.candidate_role ?? "").trim()) {
+        pushDiag(
+          "ir-node-candidate-role-mismatch",
+          id,
+          `Definition "${defId}" node "${id}" candidate_role "${got.candidate_role ?? ""}" disagrees with XML "${exp.candidate_role ?? ""}"`,
+        );
+      }
+      if (got.form_ref !== undefined && typeof got.form_ref !== "string") {
+        pushDiag("ir-node-form-ref-mismatch", id, `Definition "${defId}" node "${id}" form_ref must be a string`);
+      } else if (String(got.form_ref ?? "").trim() !== String(exp.form_ref ?? "").trim()) {
+        pushDiag(
+          "ir-node-form-ref-mismatch",
+          id,
+          `Definition "${defId}" node "${id}" form_ref "${got.form_ref ?? ""}" disagrees with XML "${exp.form_ref ?? ""}"`,
+        );
+      }
+      if (got.default_flow !== undefined && typeof got.default_flow !== "string") {
+        pushDiag("ir-node-default-flow-mismatch", id, `Definition "${defId}" node "${id}" default_flow must be a string`);
+      } else if (String(got.default_flow ?? "").trim() !== String(exp.default_flow ?? "").trim()) {
+        pushDiag(
+          "ir-node-default-flow-mismatch",
+          id,
+          `Definition "${defId}" node "${id}" default_flow "${got.default_flow ?? ""}" disagrees with XML "${exp.default_flow ?? ""}"`,
+        );
+      }
+      const gotTimer = got.timer_duration_ms === undefined ? 0 : got.timer_duration_ms;
+      const expTimer = exp.timer_duration_ms ?? 0;
+      if (typeof gotTimer !== "number" || !Number.isFinite(gotTimer) || gotTimer !== expTimer) {
+        pushDiag(
+          "ir-node-timer-mismatch",
+          id,
+          `Definition "${defId}" node "${id}" timer_duration_ms ${gotTimer} disagrees with XML ${expTimer}`,
+        );
+      }
+    }
+    for (const id of storedNodes.keys()) {
+      if (!expectedNodes.has(id)) {
+        pushDiag("ir-node-unexpected", id, `Definition "${defId}" IR contains node "${id}" absent from XML`);
+      }
+    }
+  }
+
+  // Order-independent flow semantic verification + unique legacy condition_language recovery
+  const recoveredFlowLangs = new Map();
+  if (!Array.isArray(storedIr.flows)) {
+    pushDiag("invalid-definition-ir", expectedIr.process_id ?? "", `Definition "${defId}" ir.flows must be an array`);
+  } else {
+    const expectedFlows = new Map(expectedIr.flows.map((f) => [f.id, f]));
+    const storedFlows = new Map();
+    for (let i = 0; i < storedIr.flows.length; i += 1) {
+      const f = storedIr.flows[i];
+      if (!isPlainObject(f) || typeof f.id !== "string" || f.id.length === 0) {
+        pushDiag("invalid-ir-flow", `flows[${i}]`, `Definition "${defId}" ir.flows[${i}] must be an object with non-empty string id`);
+        continue;
+      }
+      if (storedFlows.has(f.id)) {
+        pushDiag("duplicate-ir-flow", f.id, `Definition "${defId}" has duplicate IR flow "${f.id}"`);
+        continue;
+      }
+      storedFlows.set(f.id, f);
+    }
+    for (const [id, exp] of expectedFlows.entries()) {
+      const got = storedFlows.get(id);
+      if (!got) {
+        pushDiag("ir-flow-missing", id, `Definition "${defId}" IR is missing XML flow "${id}"`);
+        continue;
+      }
+      if (got.source !== exp.source) {
+        pushDiag(
+          "ir-flow-source-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" source "${got.source}" disagrees with XML "${exp.source}"`,
+        );
+      }
+      if (got.target !== exp.target) {
+        pushDiag(
+          "ir-flow-target-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" target "${got.target}" disagrees with XML "${exp.target}"`,
+        );
+      }
+      if (got.condition_expr !== undefined && typeof got.condition_expr !== "string") {
+        pushDiag("ir-flow-condition-expr-mismatch", id, `Definition "${defId}" flow "${id}" condition_expr must be a string`);
+      } else if (String(got.condition_expr ?? "").trim() !== String(exp.condition_expr ?? "").trim()) {
+        pushDiag(
+          "ir-flow-condition-expr-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" condition_expr "${got.condition_expr ?? ""}" disagrees with XML "${exp.condition_expr ?? ""}"`,
+        );
+      }
+      if (Boolean(got.is_default) !== Boolean(exp.is_default)) {
+        pushDiag(
+          "ir-flow-default-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" is_default (${Boolean(got.is_default)}) disagrees with XML (${Boolean(exp.is_default)})`,
+        );
+      }
+      if (got.condition_language === undefined) {
+        recoveredFlowLangs.set(id, exp.condition_language ?? "");
+      } else if (typeof got.condition_language !== "string") {
+        pushDiag(
+          "ir-flow-condition-language-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" condition_language must be a string`,
+        );
+      } else if (got.condition_language.trim() !== String(exp.condition_language ?? "").trim()) {
+        pushDiag(
+          "ir-flow-condition-language-mismatch",
+          id,
+          `Definition "${defId}" flow "${id}" condition_language "${got.condition_language}" disagrees with XML "${exp.condition_language ?? ""}"`,
+        );
+      }
+    }
+    for (const id of storedFlows.keys()) {
+      if (!expectedFlows.has(id)) {
+        pushDiag("ir-flow-unexpected", id, `Definition "${defId}" IR contains flow "${id}" absent from XML`);
+      }
+    }
+  }
+
+  if (diagnostics.length > 0) {
+    return { ok: false, normalizedDefinition: null, diagnostics };
+  }
+
+  // Preserve valid stored IR without mutating display fields; only fill uniquely recoverable legacy omissions.
+  const normalizedDef = structuredClone(def);
+  if (normalizedDef.ir.ir_version === undefined) {
+    normalizedDef.ir.ir_version = SUPPORTED_IR_VERSION;
+  }
+  if (
+    expectedDocLang.length > 0 &&
+    normalizedDef.ir.expression_language === undefined &&
+    !(isPlainObject(normalizedDef.ir.canonical_ir) && Object.hasOwn(normalizedDef.ir.canonical_ir, "expression_language"))
+  ) {
+    normalizedDef.ir.expression_language = expectedDocLang;
+  }
+  if (recoveredFlowLangs.size > 0) {
+    normalizedDef.ir.flows = normalizedDef.ir.flows.map((f) =>
+      recoveredFlowLangs.has(f.id)
+        ? { ...f, condition_language: recoveredFlowLangs.get(f.id) }
+        : f,
+    );
+  }
+  return { ok: true, normalizedDefinition: normalizedDef, diagnostics: [] };
+}
+
+/**
  * Pre-validates and classifies a `bpms.mbt/backup@1` bundle against the current DB state.
- * Runs async SHA-256 verification strictly outside any IndexedDB transaction.
+ * Captures an immutable deep clone of `rawBundle` synchronously before any async SHA-256
+ * or canonical BPMN XML->IR verification so caller mutations mid-flight cannot diverge
+ * inspected vs. written records.
  */
 export async function inspectBackupBundle(
-  bundle,
+  rawBundle,
   currentSnapshot,
   { currentArchivedKeys = new Set(), testLegacyDigests = undefined, conflictPolicy = "keep-existing" } = {},
 ) {
@@ -802,8 +1104,9 @@ export async function inspectBackupBundle(
   const duplicates = [];
   const conflicts = [];
   const missingReferences = [];
+  const definitionDiagnostics = [];
 
-  if (!isPlainObject(bundle)) {
+  if (!isPlainObject(rawBundle)) {
     return {
       ok: false,
       format: null,
@@ -815,6 +1118,27 @@ export async function inspectBackupBundle(
       duplicates,
       conflicts,
       missingReferences,
+      definitionDiagnostics,
+      plan: null,
+    };
+  }
+
+  let bundle;
+  try {
+    bundle = structuredClone(rawBundle);
+  } catch (err) {
+    return {
+      ok: false,
+      format: null,
+      errors: [`Backup payload could not be cloned: ${err?.message ?? "unsupported value"}`],
+      warnings,
+      counts: createEmptyCounts(),
+      legacyArchiveCounts: createEmptyCounts(),
+      unchangedCount: 0,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
       plan: null,
     };
   }
@@ -872,6 +1196,7 @@ export async function inspectBackupBundle(
       duplicates,
       conflicts,
       missingReferences,
+      definitionDiagnostics,
       plan: null,
     };
   }
@@ -1008,6 +1333,7 @@ export async function inspectBackupBundle(
       duplicates,
       conflicts,
       missingReferences,
+      definitionDiagnostics,
       plan: null,
     };
   }
@@ -1057,6 +1383,39 @@ export async function inspectBackupBundle(
     unverifiableIds,
   );
   warnings.push(...classification.warnings);
+
+  // Verify every active (executable) definition's stored IR and digests against canonical XML.
+  // Quarantined legacy definitions are excluded from executable stores and preserved in archivedLegacy.
+  const validatedActiveDefinitions = [];
+  for (const def of classification.activeRecords.definitions) {
+    const actualDigest = digestByDefId.get(def.definitionVersionId);
+    const irCheck = validateDefinitionIrAgainstXml(def, actualDigest);
+    if (!irCheck.ok) {
+      definitionDiagnostics.push(...irCheck.diagnostics);
+      for (const diag of irCheck.diagnostics) {
+        errors.push(diag.reason);
+      }
+    } else {
+      validatedActiveDefinitions.push(irCheck.normalizedDefinition);
+    }
+  }
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      format: bundle.format,
+      errors,
+      warnings,
+      counts: createEmptyCounts(),
+      legacyArchiveCounts: createEmptyCounts(),
+      unchangedCount: 0,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      plan: null,
+    };
+  }
+  classification.activeRecords.definitions = validatedActiveDefinitions;
 
   const activeUpserts = createEmptySnapshot();
   const activeCounts = createEmptyCounts();
@@ -1144,6 +1503,7 @@ export async function inspectBackupBundle(
     duplicates,
     conflicts,
     missingReferences,
+    definitionDiagnostics,
     plan: {
       activeUpserts,
       archiveEntries,
@@ -1573,9 +1933,11 @@ export class MemoryBpmsStore {
   }
 
   async inspectBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller input synchronously before any await
+    const frozenBundle = isPlainObject(bundle) ? structuredClone(bundle) : bundle;
     const currentSnapshot = await this._readActiveSnapshot();
     const currentArchivedKeys = new Set(this.archivedLegacy.keys());
-    return inspectBackupBundle(bundle, currentSnapshot, {
+    return inspectBackupBundle(frozenBundle, currentSnapshot, {
       currentArchivedKeys,
       conflictPolicy: options.conflictPolicy,
       testLegacyDigests: options.testLegacyDigests,
@@ -1583,11 +1945,13 @@ export class MemoryBpmsStore {
   }
 
   async importBackup(bundle, options = {}) {
+    // Capture an immutable snapshot of caller input synchronously before any await or retry
+    const frozenBundle = isPlainObject(bundle) ? structuredClone(bundle) : bundle;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const currentSnapshot = await this._readActiveSnapshot();
       const expectedFingerprint = computeSnapshotFingerprint(currentSnapshot);
       const currentArchivedKeys = new Set(this.archivedLegacy.keys());
-      const inspection = await inspectBackupBundle(bundle, currentSnapshot, {
+      const inspection = await inspectBackupBundle(frozenBundle, currentSnapshot, {
         currentArchivedKeys,
         conflictPolicy: options.conflictPolicy,
         testLegacyDigests: options.testLegacyDigests,
