@@ -687,7 +687,8 @@ export class IndexedDbBpmsStore {
     return {
       receipt: matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null,
       instance: inst ?? null,
-      journal: Array.isArray(journal) ? journal : [],
+      journal,
+      journalLookupStatus: Array.isArray(journal) ? "ok" : "failed",
     };
   }
 
@@ -793,8 +794,12 @@ export class IndexedDbBpmsStore {
       const resCheck = validateReceiptResponseConsistency(
         existingReceipt,
         currentForReplay,
-        Array.isArray(instJournal) ? instJournal : [],
-        { storeName: "receipts", requireInstance: false },
+        instJournal,
+        {
+          storeName: "receipts",
+          requireInstance: false,
+          journalLookupStatus: Array.isArray(instJournal) ? "ok" : "failed",
+        },
       );
       if (!resCheck.ok) {
         return {

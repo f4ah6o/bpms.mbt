@@ -25,12 +25,19 @@ function invokeKernel(payload) {
 async function readReceiptWithContext(store, instanceId, commandId) {
   if (typeof store.getReceiptWithContext === "function") {
     const ctx = await store.getReceiptWithContext(instanceId, commandId);
+    const receipt = ctx?.receipt ?? null;
+    const journalLookupError = ctx?.journalLookupError;
+    const journalLookupStatus =
+      journalLookupError != null
+        ? "failed"
+        : (ctx?.journalLookupStatus ??
+            (!receipt ? "ok" : Array.isArray(ctx?.journal) ? "ok" : "failed"));
     return {
-      receipt: ctx?.receipt ?? null,
+      receipt,
       instance: ctx?.instance ?? null,
       journal: ctx?.journal,
-      journalLookupStatus:
-        ctx?.journalLookupStatus ?? (Array.isArray(ctx?.journal) ? "ok" : "failed"),
+      journalLookupStatus,
+      journalLookupError,
     };
   }
   if (typeof store.getReceiptWithInstance === "function") {
@@ -49,9 +56,15 @@ async function readReceiptWithContext(store, instanceId, commandId) {
         journal,
         journalLookupStatus: Array.isArray(journal) ? "ok" : "failed",
       };
-    } catch {
+    } catch (err) {
       // Why not substitute []: distinguish journal lookup failure from absent history.
-      return { receipt, instance: instance ?? null, journal: null, journalLookupStatus: "failed" };
+      return {
+        receipt,
+        instance: instance ?? null,
+        journal: null,
+        journalLookupStatus: "failed",
+        journalLookupError: err,
+      };
     }
   }
   const receipt = await store.getReceipt(instanceId, commandId);
@@ -68,8 +81,14 @@ async function readReceiptWithContext(store, instanceId, commandId) {
       journal,
       journalLookupStatus: Array.isArray(journal) ? "ok" : "failed",
     };
-  } catch {
-    return { receipt, instance: instance ?? null, journal: null, journalLookupStatus: "failed" };
+  } catch (err) {
+    return {
+      receipt,
+      instance: instance ?? null,
+      journal: null,
+      journalLookupStatus: "failed",
+      journalLookupError: err,
+    };
   }
 }
 
@@ -82,6 +101,7 @@ function resolveExistingReceiptReplay(
   payloadHash,
   legacyPayloadHash,
   journalLookupStatus = undefined,
+  journalLookupError = undefined,
 ) {
   const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
   const check = invokeKernel({
@@ -112,7 +132,7 @@ function resolveExistingReceiptReplay(
       existingReceipt,
       existingInst,
       journalEntries,
-      { storeName: "receipts", requireInstance: true, journalLookupStatus },
+      { storeName: "receipts", requireInstance: true, journalLookupStatus, journalLookupError },
     );
     if (!resCheck.ok) {
       return {
@@ -506,6 +526,7 @@ export class BpmsRuntime {
       instance: existingInstForReplay,
       journal: existingJournalForReplay,
       journalLookupStatus: existingJournalStatus,
+      journalLookupError: existingJournalError,
     } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
@@ -517,6 +538,7 @@ export class BpmsRuntime {
         payloadHash,
         legacyPayloadHash,
         existingJournalStatus,
+        existingJournalError,
       );
     }
 
@@ -578,6 +600,7 @@ export class BpmsRuntime {
       instance: existingInstForReplay,
       journal: existingJournalForReplay,
       journalLookupStatus: existingJournalStatus,
+      journalLookupError: existingJournalError,
     } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
@@ -589,6 +612,7 @@ export class BpmsRuntime {
         payloadHash,
         legacyPayloadHash,
         existingJournalStatus,
+        existingJournalError,
       );
     }
 
@@ -679,6 +703,7 @@ export class BpmsRuntime {
       instance: existingInstForReplay,
       journal: existingJournalForReplay,
       journalLookupStatus: existingJournalStatus,
+      journalLookupError: existingJournalError,
     } = await readReceiptWithContext(this.store, instanceId, commandId);
     if (existingReceipt) {
       return resolveExistingReceiptReplay(
@@ -690,6 +715,7 @@ export class BpmsRuntime {
         payloadHash,
         legacyPayloadHash,
         existingJournalStatus,
+        existingJournalError,
       );
     }
 
@@ -786,6 +812,7 @@ export class BpmsRuntime {
         instance: existingInstForReplay,
         journal: existingJournalForReplay,
         journalLookupStatus: existingJournalStatus,
+        journalLookupError: existingJournalError,
       } = await readReceiptWithContext(this.store, timer.instance_id, commandId);
       if (existingReceipt) {
         const replayCheck = resolveExistingReceiptReplay(
@@ -797,6 +824,7 @@ export class BpmsRuntime {
           payloadHash,
           legacyPayloadHash,
           existingJournalStatus,
+          existingJournalError,
         );
         if (!replayCheck.ok) {
           conflicts.push({

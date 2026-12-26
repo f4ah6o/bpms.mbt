@@ -351,6 +351,173 @@ test("validateReceiptResponseConsistency: exhaustive unit matrix (0/1/multi, exa
     ]).ok,
     true,
   );
+
+  // 10. journalLookupError takes precedence even when journalLookupStatus is "omitted"
+  const omittedWithErr = validateReceiptResponseConsistency(receipt, parent, [], {
+    journalLookupStatus: "omitted",
+    journalLookupError: new Error("IDB read failed"),
+  });
+  assert.equal(omittedWithErr.ok, false);
+  assert.equal(omittedWithErr.diagnostics[0].code, "receipt-response-journal-lookup-failed");
+
+  // 11. Malformed journal rows (non-object or matching command_id with missing instance_id) -> REJECT
+  const malformedNull = validateReceiptResponseConsistency(receipt, parent, [null, 42]);
+  assert.equal(malformedNull.ok, false);
+  assert.equal(malformedNull.diagnostics[0].code, "receipt-response-journal-malformed");
+
+  const malformedMissingInst = validateReceiptResponseConsistency(receipt, parent, [
+    { instance_id: "inst-1", command_id: "cmd-a", revision: 2 },
+    { command_id: "cmd-a", revision: 99 },
+  ]);
+  assert.equal(malformedMissingInst.ok, false);
+  assert.equal(malformedMissingInst.diagnostics[0].code, "receipt-response-journal-malformed");
+
+  // 12. Invalid response revision co-occurring with journal failure reports both diagnostics
+  const badRespReceipt = structuredClone(receipt);
+  badRespReceipt.response.instance.revision = -1;
+  const coOccur = validateReceiptResponseConsistency(badRespReceipt, parent, null);
+  assert.equal(coOccur.ok, false);
+  const coCodes = coOccur.diagnostics.map((d) => d.code);
+  assert.ok(coCodes.includes("receipt-response-revision-invalid"));
+  assert.ok(coCodes.includes("receipt-response-journal-lookup-failed"));
+
+  // 13. -0 revision is normalized to +0
+  const zeroReceipt = structuredClone(receipt);
+  zeroReceipt.response.instance.revision = 0;
+  const negZero = validateReceiptResponseConsistency(zeroReceipt, parent, [
+    { instance_id: "inst-1", command_id: "cmd-a", revision: -0 },
+    { instance_id: "inst-1", command_id: "cmd-a", revision: 1 },
+  ]);
+  assert.equal(negZero.ok, false);
+  assert.equal(Object.is(negZero.diagnostics[0].journalRevisions[0], 0), true);
+});
+
+test("Runtime custom store lookup failures, completeWorkItem/tickDueTimers duplicate replay, and orphan-receipt-conflict precedence", async () => {
+  const { store: baseStore, defId, act1 } = await createRealLibraryBackup(() => new MemoryBpmsStore());
+
+  // 1. Custom store returning journalLookupError alongside journal: [] must fail closed
+  const wrappedErrorStore = {
+    getDefinition: (id) => baseStore.getDefinition(id),
+    getInstance: (id) => baseStore.getInstance(id),
+    getReceiptWithContext: async (instId, cmdId) => {
+      const ctx = await baseStore.getReceiptWithContext(instId, cmdId);
+      return {
+        receipt: ctx.receipt,
+        instance: ctx.instance,
+        journal: [],
+        journalLookupError: new Error("simulated IDB cursor abort"),
+      };
+    },
+  };
+  const errRuntime = new BpmsRuntime({ store: wrappedErrorStore });
+  const errReplay = await errRuntime.claimWorkItem({
+    instanceId: "lib-case-1",
+    activationId: act1,
+    actor: "patron-a",
+    actorRole: "patron",
+    commandId: "cmd-claim-1",
+  });
+  assert.equal(errReplay.ok, false);
+  assert.equal(errReplay.error_code, "receipt-response-conflict");
+  assert.equal(errReplay.diagnostics[0].code, "receipt-response-journal-lookup-failed");
+
+  // 2. Custom store where getJournal() throws must fail closed with receipt-response-journal-lookup-failed
+  const throwingJournalStore = {
+    getDefinition: (id) => baseStore.getDefinition(id),
+    getInstance: (id) => baseStore.getInstance(id),
+    getReceiptWithInstance: (instId, cmdId) => baseStore.getReceiptWithInstance(instId, cmdId),
+    getJournal: async () => {
+      throw new Error("journal store unavailable");
+    },
+  };
+  const throwRuntime = new BpmsRuntime({ store: throwingJournalStore });
+  const throwReplay = await throwRuntime.claimWorkItem({
+    instanceId: "lib-case-1",
+    activationId: act1,
+    actor: "patron-a",
+    actorRole: "patron",
+    commandId: "cmd-claim-1",
+  });
+  assert.equal(throwReplay.ok, false);
+  assert.equal(throwReplay.error_code, "receipt-response-conflict");
+  assert.equal(throwReplay.diagnostics[0].code, "receipt-response-journal-lookup-failed");
+
+  // 3. completeWorkItem replay detects duplicate journal for cmd-complete-1
+  baseStore.journal.set("lib-case-1::00000097", {
+    key: "lib-case-1::00000097",
+    instance_id: "lib-case-1",
+    revision: 97,
+    command_id: "cmd-complete-1",
+  });
+  const baseRuntime = new BpmsRuntime({ store: baseStore });
+  const compReplay = await baseRuntime.completeWorkItem({
+    instanceId: "lib-case-1",
+    activationId: act1,
+    actor: "patron-a",
+    actorRole: "patron",
+    commandId: "cmd-complete-1",
+    input: {
+      patronCardNo: "M-2026-8888",
+      bookTitle: "非公開蔵書タイトル",
+      pickupBranch: "中央館",
+      requestNote: "SECRET_PATRON_PII_DO_NOT_LEAK_998877",
+    },
+  });
+  assert.equal(compReplay.ok, false);
+  assert.equal(compReplay.error_code, "receipt-response-conflict");
+  assert.equal(compReplay.diagnostics[0].code, "receipt-response-journal-duplicate");
+
+  // 4. tickDueTimers replay detects duplicate journal on timer command_id
+  const timerInst = await baseStore.getInstance("lib-case-1");
+  const pendingTimer = {
+    key: "lib-case-1::tmr-dup",
+    instance_id: "lib-case-1",
+    timer_id: "tmr-dup",
+    step_key: "step-dup-1",
+    status: "pending",
+    due_at_ms: 1_000,
+  };
+  baseStore.timers.set(pendingTimer.key, pendingTimer);
+  const timerCmdId = `timer:${pendingTimer.step_key}`;
+  const timerPayload = { op: "fire_timer", timerId: pendingTimer.timer_id, stepKey: pendingTimer.step_key };
+  const timerReceiptKey = makeReceiptKey("lib-case-1", timerCmdId);
+  baseStore.receipts.set(timerReceiptKey, {
+    key: timerReceiptKey,
+    instanceId: "lib-case-1",
+    commandId: timerCmdId,
+    payloadHash: await hashCommandPayload(timerPayload),
+    state: "completed",
+    response: { instance: timerInst, transitions: [] },
+  });
+  baseStore.journal.set("lib-case-1::00000095", {
+    key: "lib-case-1::00000095",
+    instance_id: "lib-case-1",
+    revision: 95,
+    command_id: timerCmdId,
+  });
+  baseStore.journal.set("lib-case-1::00000096", {
+    key: "lib-case-1::00000096",
+    instance_id: "lib-case-1",
+    revision: 96,
+    command_id: timerCmdId,
+  });
+  const tickRes = await baseRuntime.tickDueTimers();
+  assert.ok(Array.isArray(tickRes.conflicts));
+  assert.equal(tickRes.conflicts.length, 1);
+  assert.equal(tickRes.conflicts[0].error_code, "receipt-response-conflict");
+  assert.equal(tickRes.conflicts[0].diagnostics[0].code, "receipt-response-journal-duplicate");
+
+  // 5. Error precedence: orphan-receipt-conflict beats receipt-response-conflict
+  baseStore.instances.delete("lib-case-1");
+  const orphanReplay = await baseRuntime.startInstance({
+    definitionVersionId: defId,
+    instanceId: "lib-case-1",
+    commandId: "cmd-start-1",
+    actor: "patron-a",
+    variables: { secretNote: "SECRET_PATRON_PII_DO_NOT_LEAK_998877" },
+  });
+  assert.equal(orphanReplay.ok, false);
+  assert.equal(orphanReplay.error_code, "orphan-receipt-conflict");
 });
 
 test("Runtime replay (start/claim/complete/timer) & commitPlan refuse pre-existing duplicate journal without deleting rows or double-executing, preserving error precedence", async () => {
