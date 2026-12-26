@@ -103,6 +103,7 @@ npm run test:e2e
   - **公開ランタイム API (`BpmsRuntime`)**: `deployDefinition` 時に XML 検証・IR 生成・原子バージョン採番を強制し、`startInstance` / `completeWorkItem` / `tickDueTimers` は固定された `definitionVersionId` の IR で実行します。
   - **ブラウザ UI (`site/src/main.mjs`)**: 復元前モーダルで検証エラー・構造化診断・退避件数・競合件数を表示し、エラーがあるバックアップは確定ボタンを無効化します。
   - **旧形式バックアップと採番履歴**: `definitionVersionSeq` を含まない旧バックアップは `Math.max(既存Seq, 既存定義, 取込定義)` で単調性を保護します（旧バックアップ出力前に削除済みの番号は復元不可）。`ir_version` や `condition_language` が省略された旧 IR は XML と明示 `processId` から一意に復元できる場合のみ補完し、曖昧または意味不一致の場合は実行対象へ入れず構造化診断を返します。
+  - **保存済みレシート応答と実行履歴の整合性 (`validateReceiptResponseConsistency`)**: `inspectBackup` / `importBackup` / 復元プレビュー UI / `BpmsRuntime` 早期再送（`startInstance` / `claimWorkItem` / `completeWorkItem` / `tickDueTimers`） / 両ストア `commitPlan` で共通検証を実行します。ランタイム応答（`response.instance` または `transitions` を持つ応答、および `BpmsRuntime` 経由の再送）は、`response.instance.instance_id` が親インスタンス ID と一致し、`definition_version_id` が固定定義 ID と一致し、`revision` が `0..parent.revision` の安全な整数であり、かつ `(instanceId, commandId)` に一意一致する `journal` がある場合はその `revision` と一致することを検証します。正当な過去コマンドの再送は現在スナップショットへ上書きせず元の応答を返し、最小旧形式（`{ instance: { instance_id, revision }, transitions: [] }`）や低水準ストア直呼びの独自応答（`instance`/`transitions` なし；ただしトップレベル `instanceId` / `commandId` が矛盾または不正型・空文字の場合は拒否）との後方互換性を維持します。再送時のエラー優先順位は `command-id-conflict` > `orphan-receipt-conflict` > `receipt-response-conflict` であり、不整合検出時は構造化診断（`store` / `instanceId` / `commandId` / `code` / `field` / `reason`、変数・個人情報なし）を返し、既存ストアを変更・削除しません。
 
 ## GitHub Pages デプロイ
 

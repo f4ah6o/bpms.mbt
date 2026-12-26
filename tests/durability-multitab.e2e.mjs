@@ -161,6 +161,63 @@ async function runPersistentProfileRestartTest(siteUrl) {
     const completedText = await s5.page.locator("#instanceDetail").textContent();
     assert.ok(completedText.includes("completed"), "Expected completed instance state preserved after restart");
     assert.ok(!completedText.includes("pending"), "Expected zero pending timers after completion and restart");
+
+    // Round 7 UI verification: open restore preview modal with a corrupted receipt backup containing
+    // HTML metacharacters in commandId -> verify escaped receiptDiagnostics, disabled confirm, zero duplicates
+    const corruptUiBackup = {
+      format: "bpms.mbt/backup@1",
+      exportedAtMs: Date.now(),
+      definitions: [],
+      instances: [
+        {
+          instance_id: "inst-ui-r7",
+          definition_version_id: "proc@v1-00000000",
+          revision: 1,
+          status: "running",
+          work_items: [],
+          timers: [],
+        },
+      ],
+      receipts: [
+        {
+          instanceId: "inst-ui-r7",
+          commandId: "cmd-<img src=x onerror=alert(1)>",
+          payloadHash: "sha256-v1:0000000000000000000000000000000000000000000000000000000000000000",
+          state: "completed",
+          response: {
+            instance: {
+              instance_id: "inst-ui-r7",
+              definition_version_id: "proc@v1-00000000",
+              revision: 99,
+            },
+          },
+        },
+      ],
+      journal: [],
+    };
+    await s5.page.setInputFiles("#importFile", {
+      name: "corrupt-r7.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(corruptUiBackup), "utf8"),
+    });
+    await s5.page.waitForSelector("#restoreModal:not([hidden])");
+    const uiPreviewCheck = await s5.page.evaluate(() => {
+      const body = document.getElementById("restorePreviewBody");
+      const confirmBtn = document.getElementById("btnConfirmRestore");
+      const items = Array.from(body.querySelectorAll("li"));
+      return {
+        confirmDisabled: Boolean(confirmBtn?.disabled),
+        itemCount: items.length,
+        text: body.textContent || "",
+        imgCount: body.querySelectorAll("img").length,
+      };
+    });
+    assert.equal(uiPreviewCheck.confirmDisabled, true, "Corrupted receipt backup must disable restore confirm button");
+    assert.equal(uiPreviewCheck.itemCount, 1, "receiptDiagnostics must not duplicate into otherErrors");
+    assert.equal(uiPreviewCheck.imgCount, 0, "HTML metacharacters in commandId must be escaped in restore modal");
+    assert.ok(uiPreviewCheck.text.includes("response.instance.revision"));
+    assert.ok(uiPreviewCheck.text.includes("receipt-response-revision-future"));
+    await s5.page.click("#btnCancelRestore");
     await s5.context.close();
 
     assert.deepEqual(errors, [], `Expected zero browser errors in persistent restart E2E, got: ${errors.join("; ")}`);
@@ -691,6 +748,179 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r6BrowserCheck.orphanReplayCode, "orphan-receipt-conflict");
     assert.equal(r6BrowserCheck.orphanInstAfter, null);
     assert.equal(r6BrowserCheck.orphanReceiptStillPresent, true);
+
+    // Race 7 (Round 7): Real-browser IndexedDB verification of saved receipt response integrity:
+    // corrupted backup rejection (other instance_id / future revision / journal mismatch),
+    // pre-existing inconsistent DB replay refusal, and 2-tab concurrent restore + historical replay
+    const r7BrowserCheck = await tabA.evaluate(
+      async ({ baseDbName }) => {
+        const srcDb = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r7_src`,
+          channelName: `ch_${baseDbName}_r7_src`,
+        });
+        const dstDb = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r7_dst`,
+          channelName: `ch_${baseDbName}_r7_dst`,
+        });
+        try {
+          const srcRt = new window.__bpms.BpmsRuntime({ store: srcDb, clock: () => 1_960_000_000_000 });
+          const dep = await srcRt.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML, label: "Browser R7 Return" });
+          const started = await srcRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r7-browser",
+            commandId: "cmd-r7-start",
+            actor: "patron-r7",
+          });
+          const actId = started.instance.work_items.find((w) => w.status === "open").activation_id;
+          await srcRt.completeWorkItem({
+            instanceId: "inst-r7-browser",
+            activationId: actId,
+            actor: "counter-r7",
+            actorRole: "library.counter",
+            input: { returnChecked: true, returnNote: "done" },
+            commandId: "cmd-r7-complete",
+          });
+          const fullBackup = await srcDb.exportBackup();
+
+          const otherBackup = structuredClone(fullBackup);
+          otherBackup.receipts.find((r) => r.commandId === "cmd-r7-start").response.instance.instance_id = "inst-other";
+          const otherInspect = await dstDb.inspectBackup(otherBackup);
+
+          const futureBackup = structuredClone(fullBackup);
+          futureBackup.receipts.find((r) => r.commandId === "cmd-r7-start").response.instance.revision = 99;
+          const futureInspect = await dstDb.inspectBackup(futureBackup);
+
+          let futureImportErrCode = null;
+          try {
+            await dstDb.importBackup(futureBackup);
+          } catch (err) {
+            futureImportErrCode = err?.code ?? "unknown";
+          }
+          const instCountAfterReject = (await dstDb.listInstances()).length;
+
+          // Restore valid backup, then verify historical start replay returns rev 1 while instance stays rev 2
+          await dstDb.importBackup(fullBackup);
+          const dstRt = new window.__bpms.BpmsRuntime({ store: dstDb, clock: () => 1_960_000_005_000 });
+          const histReplay = await dstRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r7-browser",
+            commandId: "cmd-r7-start",
+            actor: "patron-r7",
+          });
+          const instAfterHist = await dstDb.getInstance("inst-r7-browser");
+
+          // Corrupt pre-existing receipt directly in IndexedDB -> must return receipt-response-conflict
+          const rawDb = await dstDb.open();
+          const savedStart = await dstDb.getReceipt("inst-r7-browser", "cmd-r7-start");
+          savedStart.response.instance.revision = 2; // <= parent rev 2, but disagrees with journal rev 1
+          const tx = rawDb.transaction(["receipts"], "readwrite");
+          tx.objectStore("receipts").put(savedStart);
+          await new Promise((res, rej) => {
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+          });
+
+          const corruptReplay = await dstRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r7-browser",
+            commandId: "cmd-r7-start",
+            actor: "patron-r7",
+          });
+          const receiptStillPresent = Boolean(await dstDb.getReceipt("inst-r7-browser", "cmd-r7-start"));
+
+          return {
+            otherOk: otherInspect.ok,
+            otherField: otherInspect.receiptDiagnostics?.[0]?.field ?? null,
+            futureOk: futureInspect.ok,
+            futureField: futureInspect.receiptDiagnostics?.[0]?.field ?? null,
+            futureImportErrCode,
+            instCountAfterReject,
+            histReplayOk: histReplay.ok,
+            histReplayFlag: histReplay.replayed,
+            histReplayRev: histReplay.instance?.revision ?? null,
+            currentInstRev: instAfterHist?.revision ?? null,
+            corruptReplayOk: corruptReplay.ok,
+            corruptReplayCode: corruptReplay.error_code ?? null,
+            corruptReplayField: corruptReplay.diagnostics?.[0]?.field ?? null,
+            receiptStillPresent,
+            fullBackup,
+            defId: dep.definition.definitionVersionId,
+          };
+        } finally {
+          await srcDb.close();
+          await dstDb.close();
+          try {
+            indexedDB.deleteDatabase(`${baseDbName}_r7_src`);
+            indexedDB.deleteDatabase(`${baseDbName}_r7_dst`);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      },
+      { baseDbName: dbName },
+    );
+    assert.equal(r7BrowserCheck.otherOk, false, "Browser IndexedDB must reject other-instance receipt response");
+    assert.equal(r7BrowserCheck.otherField, "response.instance.instance_id");
+    assert.equal(r7BrowserCheck.futureOk, false, "Browser IndexedDB must reject future-revision receipt response");
+    assert.equal(r7BrowserCheck.futureField, "response.instance.revision");
+    assert.equal(r7BrowserCheck.futureImportErrCode, "invalid-backup");
+    assert.equal(r7BrowserCheck.instCountAfterReject, 0);
+    assert.equal(r7BrowserCheck.histReplayOk, true);
+    assert.equal(r7BrowserCheck.histReplayFlag, true);
+    assert.equal(r7BrowserCheck.histReplayRev, 1);
+    assert.equal(r7BrowserCheck.currentInstRev, 2);
+    assert.equal(r7BrowserCheck.corruptReplayOk, false, "Pre-existing journal-mismatched receipt must not replay as ok:true");
+    assert.equal(r7BrowserCheck.corruptReplayCode, "receipt-response-conflict");
+    assert.equal(r7BrowserCheck.corruptReplayField, "response.instance.revision");
+    assert.equal(r7BrowserCheck.receiptStillPresent, true);
+
+    // 2-tab concurrent restore (Tab A) + historical replay (Tab B) on a shared IndexedDB
+    const r7SharedDb = `${dbName}_r7_2tab`;
+    await tabA.evaluate(
+      async ({ sharedDb, backup }) => {
+        const s = new window.__bpms.IndexedDbBpmsStore({ dbName: sharedDb, channelName: `ch_${sharedDb}` });
+        await s.importBackup(backup);
+        await s.close();
+      },
+      { sharedDb: r7SharedDb, backup: r7BrowserCheck.fullBackup },
+    );
+    const [tabARestore, tabBReplay] = await Promise.all([
+      tabA.evaluate(
+        async ({ sharedDb, backup }) => {
+          const s = new window.__bpms.IndexedDbBpmsStore({ dbName: sharedDb, channelName: `ch_${sharedDb}` });
+          try {
+            const res = await s.importBackup(backup);
+            return { ok: true, instances: res.instances };
+          } finally {
+            await s.close();
+          }
+        },
+        { sharedDb: r7SharedDb, backup: r7BrowserCheck.fullBackup },
+      ),
+      tabB.evaluate(
+        async ({ sharedDb, defId }) => {
+          const s = new window.__bpms.IndexedDbBpmsStore({ dbName: sharedDb, channelName: `ch_${sharedDb}` });
+          try {
+            const rt = new window.__bpms.BpmsRuntime({ store: s, clock: () => 1_960_000_010_000 });
+            const rep = await rt.startInstance({
+              definitionVersionId: defId,
+              instanceId: "inst-r7-browser",
+              commandId: "cmd-r7-start",
+              actor: "patron-r7",
+            });
+            return { ok: rep.ok, replayed: rep.replayed, rev: rep.instance?.revision ?? null };
+          } finally {
+            await s.close();
+          }
+        },
+        { sharedDb: r7SharedDb, defId: r7BrowserCheck.defId },
+      ),
+    ]);
+    assert.equal(tabARestore.ok, true);
+    assert.equal(tabARestore.instances, 0);
+    assert.equal(tabBReplay.ok, true);
+    assert.equal(tabBReplay.replayed, true);
+    assert.equal(tabBReplay.rev, 1);
 
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
