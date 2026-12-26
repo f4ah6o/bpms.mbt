@@ -2664,6 +2664,9 @@ class IndexedInstanceChildMap extends Map {
  * O(matches log matches) with 0 primary Map iterations and 0 wasted clones.
  * Why not encode `(role, status)` with a delimiter like `::`: JSON array keys
  * cannot collide when role or status values contain delimiters.
+ * Write-through invariant: external callers mutating a stored row must write
+ * back via `.set(key, row)` so secondary buckets stay synchronized (runtime
+ * `commitPlan` and `importBackup` always clone).
  */
 class IndexedWorkItemMap extends IndexedInstanceChildMap {
   #byRole = new Map();
@@ -2773,7 +2776,7 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
     }
     pairs.sort((a, b) => {
       const diff = (b.row.created_at_ms ?? 0) - (a.row.created_at_ms ?? 0);
-      return diff !== 0 ? diff : a.seq - b.seq;
+      return diff !== 0 && !Number.isNaN(diff) ? diff : a.seq - b.seq;
     });
     return pairs.map((p) => structuredClone(p.row));
   }

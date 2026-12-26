@@ -341,6 +341,23 @@ test("R11 filter edge cases, immutability, tie-break preservation, and empty-buc
     "Equal created_at_ms must preserve primary Map insertion order even after role/status re-indexing",
   );
 
+  // NaN / Infinity created_at_ms tie-break after re-indexing must also preserve primary Map insertion order
+  const nanStore = new MemoryBpmsStore();
+  nanStore.workItems.set("n1::a1", { key: "n1::a1", instance_id: "n1", activation_id: "a1", candidate_role: "r1", status: "open", created_at_ms: Number.NaN });
+  nanStore.workItems.set("n2::a2", { key: "n2::a2", instance_id: "n2", activation_id: "a2", candidate_role: "r1", status: "open", created_at_ms: Number.NaN });
+  nanStore.workItems.set("n1::a1", { key: "n1::a1", instance_id: "n1", activation_id: "a1", candidate_role: "r2", status: "open", created_at_ms: Number.NaN });
+  nanStore.workItems.set("n1::a1", { key: "n1::a1", instance_id: "n1", activation_id: "a1", candidate_role: "r1", status: "open", created_at_ms: Number.NaN });
+  const nanOut = await nanStore.listWorkItems({ role: "r1", status: "open" });
+  assert.deepEqual(nanOut.map((w) => w.key), ["n1::a1", "n2::a2"], "NaN created_at_ms must preserve Map insertion order");
+
+  const infStore = new MemoryBpmsStore();
+  infStore.workItems.set("inf1::a1", { key: "inf1::a1", instance_id: "inf1", activation_id: "a1", candidate_role: "r1", status: "open", created_at_ms: Infinity });
+  infStore.workItems.set("inf2::a2", { key: "inf2::a2", instance_id: "inf2", activation_id: "a2", candidate_role: "r1", status: "open", created_at_ms: Infinity });
+  infStore.workItems.set("inf1::a1", { key: "inf1::a1", instance_id: "inf1", activation_id: "a1", candidate_role: "r2", status: "open", created_at_ms: Infinity });
+  infStore.workItems.set("inf1::a1", { key: "inf1::a1", instance_id: "inf1", activation_id: "a1", candidate_role: "r1", status: "open", created_at_ms: Infinity });
+  const infOut = await infStore.listWorkItems({ role: "r1", status: "open" });
+  assert.deepEqual(infOut.map((w) => w.key), ["inf1::a1", "inf2::a2"], "Infinity created_at_ms must preserve Map insertion order");
+
   // Mutating returned object must NOT mutate stored state
   r1Open[0].status = "hacked";
   r1Open[0].candidate_role = "hacked";

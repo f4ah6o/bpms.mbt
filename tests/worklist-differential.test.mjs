@@ -63,7 +63,15 @@ test("R11 differential: fixed-seed randomized operations match naive full-scan r
       const instId = pick(instIds);
       const role = pick(roles);
       const status = pick(statuses);
-      const created = rng() < 0.2 ? undefined : 1000 + Math.floor(rng() * 6); // heavy timestamp ties
+      const createdRoll = rng();
+      const created =
+        createdRoll < 0.15
+          ? undefined
+          : createdRoll < 0.25
+            ? Number.NaN
+            : createdRoll < 0.35
+              ? -500 + Math.floor(rng() * 3)
+              : 1000 + Math.floor(rng() * 6); // heavy timestamp ties + NaN/negative
       const row = {
         key: k,
         instance_id: instId,
