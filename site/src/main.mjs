@@ -182,13 +182,24 @@ function renderDeployedDefinitions() {
     container.innerHTML = `<p class="empty-state">配備済みの定義はまだありません。上のテンプレートまたは XML から配備してください。</p>`;
     return;
   }
+  const versionCounts = new Map();
+  for (const def of state.definitions) {
+    const key = `${def.processId ?? ""}@v${def.version ?? ""}`;
+    versionCounts.set(key, (versionCounts.get(key) ?? 0) + 1);
+  }
   container.innerHTML = state.definitions
-    .map(
-      (def) => `
+    .map((def) => {
+      const key = `${def.processId ?? ""}@v${def.version ?? ""}`;
+      const isCoexisting = (versionCounts.get(key) ?? 0) > 1;
+      const shortDigest = String(def.digest ?? def.xmlDigest ?? def.definitionVersionId ?? "").slice(0, 8);
+      const versionBadge = isCoexisting
+        ? `<span class="badge badge-running">v${escapeHtml(def.version)} · ${escapeHtml(shortDigest)}</span><span class="badge badge-warn">同版併存</span>`
+        : `<span class="badge badge-running">v${escapeHtml(def.version)}</span>`;
+      return `
       <div class="item-card" data-def-id="${escapeHtml(def.definitionVersionId)}">
         <div class="item-top">
           <strong>${escapeHtml(def.name)}</strong>
-          <span class="badge badge-running">v${escapeHtml(def.version)}</span>
+          <div>${versionBadge}</div>
         </div>
         <div class="item-meta">
           ID: <code>${escapeHtml(def.definitionVersionId)}</code> / 配備: ${escapeHtml(formatTime(def.deployedAtMs))}
@@ -199,8 +210,8 @@ function renderDeployedDefinitions() {
           <button type="button" class="btn btn-secondary" data-action="delete-def" data-def-id="${escapeHtml(def.definitionVersionId)}">削除</button>
         </div>
       </div>
-    `,
-    )
+    `;
+    })
     .join("");
 }
 
@@ -1021,9 +1032,18 @@ async function openRestorePreview(bundle) {
   if (!inspection.ok) {
     state.pendingRestoreBundle = null;
     confirmBtn.disabled = true;
+    const diagItems =
+      Array.isArray(inspection.definitionDiagnostics) && inspection.definitionDiagnostics.length > 0
+        ? inspection.definitionDiagnostics
+            .map(
+              (d) =>
+                `<li><code>${escapeHtml(d.definitionVersionId || "-")}</code> / <code>${escapeHtml(d.element_id || "-")}</code> [${escapeHtml(d.code)}]: ${escapeHtml(d.reason)}</li>`,
+            )
+            .join("")
+        : inspection.errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("");
     body.innerHTML = `
       <strong style="color:#991b1b;">バックアップファイルに問題があるため復元できません:</strong>
-      <ul class="diag-list">${inspection.errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul>
+      <ul class="diag-list">${diagItems}</ul>
     `;
   } else {
     state.pendingRestoreBundle = bundle;
@@ -1031,6 +1051,15 @@ async function openRestorePreview(bundle) {
     const archivedNote =
       inspection.legacyArchiveCounts.definitions > 0 || inspection.legacyArchiveCounts.instances > 0
         ? `<li>以前のサンプルの退避対象: 定義 ${inspection.legacyArchiveCounts.definitions}件 / 案件 ${inspection.legacyArchiveCounts.instances}件（通常一覧には混入せず退避ストアへ分離）</li>`
+        : "";
+    const versionCollisionNote =
+      Array.isArray(inspection.versionCollisions) && inspection.versionCollisions.length > 0
+        ? `<li>同版番号の別定義併存（別DB由来・完全な definitionVersionId で区別して両方保持）: ${inspection.versionCollisions
+            .map(
+              (c) =>
+                `<code>${escapeHtml(c.processId)}</code> v${escapeHtml(c.version)} (<code>${escapeHtml(c.incomingDefinitionVersionId)}</code> / <code>${escapeHtml(c.existingDefinitionVersionId)}</code>)`,
+            )
+            .join("、")}</li>`
         : "";
     const conflictNote =
       inspection.conflicts.length > 0
@@ -1047,6 +1076,7 @@ async function openRestorePreview(bundle) {
         <li>取り込み対象のローカル監査ログ: ${inspection.counts.journal}件</li>
         <li>既に同一内容のため変更なし: ${inspection.unchangedCount}件</li>
         ${archivedNote}
+        ${versionCollisionNote}
         ${conflictNote}
         ${warningNote}
       </ul>

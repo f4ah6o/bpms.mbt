@@ -472,6 +472,82 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r4BrowserCheck.replayB.replayed, true);
     assert.equal(r4BrowserCheck.replayB.id, "a");
 
+    // Race 5 (Round 5): Real-browser IndexedDB verification of tampered IR rejection
+    // and cross-DB same-(processId, version) coexistence with full-ID execution & monotonic v2 deploy
+    const r5BrowserCheck = await tabA.evaluate(
+      async ({ baseDbName }) => {
+        const db1 = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r5_a`,
+          channelName: `ch_${baseDbName}_r5_a`,
+        });
+        const db2 = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r5_b`,
+          channelName: `ch_${baseDbName}_r5_b`,
+        });
+        try {
+          const rt1 = new window.__bpms.BpmsRuntime({ store: db1, clock: () => 1_900_000_100_000 });
+          const rt2 = new window.__bpms.BpmsRuntime({ store: db2, clock: () => 1_900_000_100_500 });
+          const altXml = window.__bpms.LIBRARY_RETURN_XML.replace("返却確認", "返却確認（別DBブラウザ版）");
+          const dep1 = await rt1.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML, label: "Browser DB1 v1" });
+          const dep2 = await rt2.deployDefinition({ xml: altXml, label: "Browser DB2 v1" });
+
+          const backup1 = await db1.exportBackup();
+          const tampered = structuredClone(backup1);
+          tampered.definitions[0].ir.process_id = "tampered_browser_proc";
+
+          const tamperedInspect = await db2.inspectBackup(tampered);
+          let tamperedRejectedCode = null;
+          try {
+            await db2.importBackup(tampered);
+          } catch (err) {
+            tamperedRejectedCode = err?.code ?? "unknown";
+          }
+
+          const preview = await db2.inspectBackup(backup1);
+          await db2.importBackup(backup1);
+          const defsAfter = await db2.listDefinitions();
+          const run1 = await rt2.startInstance({
+            definitionVersionId: dep1.definition.definitionVersionId,
+            instanceId: "inst-r5-browser-1",
+            commandId: "cmd-r5-browser-1",
+          });
+          const nextDep = await rt2.deployDefinition({
+            xml: window.__bpms.LIBRARY_RETURN_XML,
+            label: "Browser Post-Coexist v2",
+          });
+
+          return {
+            tamperedOk: tamperedInspect.ok,
+            tamperedDiagCodes: (tamperedInspect.definitionDiagnostics ?? []).map((d) => d.code),
+            tamperedRejectedCode,
+            previewOk: preview.ok,
+            collisionCount: (preview.versionCollisions ?? []).length,
+            defsCount: defsAfter.length,
+            run1Ok: run1.ok,
+            run1DefId: run1.instance?.definition_version_id,
+            expectedDef1Id: dep1.definition.definitionVersionId,
+            nextVersion: nextDep.definition?.version,
+          };
+        } finally {
+          await db1.close();
+          await db2.close();
+        }
+      },
+      { baseDbName: dbName },
+    );
+    assert.equal(r5BrowserCheck.tamperedOk, false, "Browser IndexedDB must reject tampered IR in inspectBackup");
+    assert.ok(
+      r5BrowserCheck.tamperedDiagCodes.includes("ir-process-id-mismatch"),
+      `Expected ir-process-id-mismatch diagnostic in browser, got ${JSON.stringify(r5BrowserCheck.tamperedDiagCodes)}`,
+    );
+    assert.equal(r5BrowserCheck.tamperedRejectedCode, "invalid-backup");
+    assert.equal(r5BrowserCheck.previewOk, true);
+    assert.equal(r5BrowserCheck.collisionCount, 1);
+    assert.equal(r5BrowserCheck.defsCount, 2);
+    assert.equal(r5BrowserCheck.run1Ok, true);
+    assert.equal(r5BrowserCheck.run1DefId, r5BrowserCheck.expectedDef1Id);
+    assert.equal(r5BrowserCheck.nextVersion, 2);
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 

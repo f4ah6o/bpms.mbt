@@ -873,7 +873,12 @@ export class IndexedDbBpmsStore {
         throw createStructuredError("invalid-backup", inspection.errors.join("; "), inspection);
       }
 
-      const { activeUpserts, archiveEntries, definitionVersionSeq = [] } = inspection.plan;
+      const {
+        activeUpserts,
+        archiveEntries,
+        definitionVersionSeq = [],
+        replaceInstanceUnitIds = [],
+      } = inspection.plan;
       const tx = db.transaction(ALL_STORES, "readwrite");
       const done = txDone(tx);
       const defStore = tx.objectStore("definitions");
@@ -947,6 +952,23 @@ export class IndexedDbBpmsStore {
             lastVersion: mergedMax,
             updatedAtMs: nowMs,
           });
+        }
+      }
+      if (replaceInstanceUnitIds.length > 0) {
+        const replaceSet = new Set(replaceInstanceUnitIds);
+        for (const instId of replaceInstanceUnitIds) {
+          instStore.delete(instId);
+          const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(instId));
+          for (const k of oldWorkKeys) workStore.delete(k);
+          const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(instId));
+          for (const k of oldTimerKeys) timerStore.delete(k);
+          const oldJournalKeys = await reqPromise(journalStore.index("by_instance").getAllKeys(instId));
+          for (const k of oldJournalKeys) journalStore.delete(k);
+        }
+        for (const r of liveReceipts) {
+          if (typeof r?.instanceId === "string" && replaceSet.has(r.instanceId) && typeof r?.key === "string") {
+            receiptStore.delete(r.key);
+          }
         }
       }
       for (const inst of activeUpserts.instances) {
