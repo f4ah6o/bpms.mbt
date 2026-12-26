@@ -494,7 +494,7 @@ async function runSingleWorker({ storeModulePath, sizes = [100, 1000, 10000], la
       const tmR = tmP.read();
       wiP.restore();
       tmP.restore();
-      if (!res.ok) throw new Error(`importBackup failed: ${JSON.stringify(res.errors)}`);
+      if (res.instances !== cell.imported) throw new Error(`importBackup count mismatch: ${JSON.stringify(res)}`);
       if (it >= cell.warmup) {
         importTimes.push(elapsed);
         totalImportVisits += wiR.visits + tmR.visits;

@@ -226,7 +226,7 @@ test("R9 BEFORE reproduction: MemoryBpmsStore.importBackup avoids per-instance f
   const tmProbe = instrumentMapIterations(target.timers);
   try {
     const res = await target.importBackup(bundle, { conflictPolicy: "keep-existing" });
-    assert.equal(res.ok, true);
+    assert.equal(res.instances, importedK);
     const totalVisits = wiProbe.read().visits + tmProbe.read().visits;
     // _readActiveSnapshotSync reads workItems + timers once for inspect and once for TOCTOU check (~4 * existingN = 4000).
     // Before R9, per-instance rescan inside activeUpserts.instances adds K * 2 * existingN = 40,000+ visits!
