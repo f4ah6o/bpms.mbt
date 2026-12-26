@@ -829,6 +829,31 @@ const RUNTIME_SNAPSHOT_MARKER_KEYS = [
   "variables",
 ];
 
+function describeJournalRevision(rev) {
+  if (typeof rev === "number") {
+    if (Number.isNaN(rev)) return "invalid:nan";
+    if (!Number.isFinite(rev)) return "invalid:non-finite";
+    if (!Number.isSafeInteger(rev)) return "invalid:non-integer";
+    if (rev < 0) return "invalid:negative";
+    return rev === 0 ? 0 : rev;
+  }
+  if (rev === null) return "invalid:null";
+  if (rev === undefined) return "invalid:undefined";
+  if (typeof rev === "string") return "invalid:string";
+  return "invalid:other";
+}
+
+function sortJournalRevisions(revs) {
+  return revs.slice().sort((a, b) => {
+    const aNum = typeof a === "number";
+    const bNum = typeof b === "number";
+    if (aNum && bNum) return a - b;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+  });
+}
+
 /**
  * Shared pure consistency validator for a saved command receipt's `response` against its
  * associated parent `instance` and retained `journal` entries.
@@ -847,25 +872,38 @@ const RUNTIME_SNAPSHOT_MARKER_KEYS = [
  *     runtime snapshot fields remain backward-compatible when `definition_version_id` is omitted.
  *   - `response.instance.revision` must be a safe non-negative integer `<= parentInstance.revision`
  *     (never future, never non-integer/negative; older historical revisions are preserved).
- *   - When `journalEntries` contains a unique entry matching `(receipt.instanceId, receipt.commandId)`
- *     with a valid safe integer `revision`, `response.instance.revision` must equal that journal revision.
+ *   - Command journal matching (MoonBit kernel emits at most one `journal_entry` per committed
+ *     `(instance_id, command_id)`):
+ *     - Distinguishes omitted/empty journal (`[]`) from lookup failures (`journalLookupStatus: "failed"`,
+ *       `journalLookupError`, or non-array `journalEntries`).
+ *     - 0 matching entries: valid (legacy backup or store-direct commit without journal).
+ *     - 1 matching entry: `revision` must be a valid safe non-negative integer equal to
+ *       `response.instance.revision` (otherwise `receipt-response-journal-invalid-revision` or
+ *       `receipt-response-journal-mismatch`).
+ *     - >=2 matching entries: rejected order-independently as `receipt-response-journal-duplicate`
+ *       (never picking first/last row and never silently skipping validation).
  * - Store-direct custom responses (no `instance`, no `transitions`, `requireInstance: false`):
  *   - Allowed unless top-level `response.instanceId` / `response.commandId` contradicts the receipt.
  *
- * Diagnostics never include response variables, payloads, or PII.
+ * Diagnostics never include response variables, payloads, raw invalid values, or PII.
  */
 export function validateReceiptResponseConsistency(
   receipt,
   parentInstance,
   journalEntries = [],
-  { storeName = "receipts", requireInstance = false } = {},
+  {
+    storeName = "receipts",
+    requireInstance = false,
+    journalLookupStatus = undefined,
+    journalLookupError = undefined,
+  } = {},
 ) {
   const diagnostics = [];
   const receiptInstanceId = typeof receipt?.instanceId === "string" ? receipt.instanceId : "";
   const receiptCommandId = typeof receipt?.commandId === "string" ? receipt.commandId : "";
   const parentInstId = typeof parentInstance?.instance_id === "string" ? parentInstance.instance_id : "";
 
-  const pushDiag = (code, field, reason) => {
+  const pushDiag = (code, field, reason, extra = undefined) => {
     diagnostics.push({
       store: storeName,
       instanceId: receiptInstanceId,
@@ -873,6 +911,7 @@ export function validateReceiptResponseConsistency(
       code,
       field,
       reason,
+      ...(extra ?? {}),
     });
   };
 
@@ -991,11 +1030,13 @@ export function validateReceiptResponseConsistency(
 
   // 3. revision must be a safe non-negative integer <= parentInstance.revision,
   //    and match unique journal entry revision when retained journal matches (instanceId, commandId)
-  if (
-    typeof respInst.revision !== "number" ||
-    !Number.isSafeInteger(respInst.revision) ||
-    respInst.revision < 0
-  ) {
+  const respRevValid =
+    typeof respInst.revision === "number" &&
+    Number.isSafeInteger(respInst.revision) &&
+    respInst.revision >= 0;
+  const responseRevisionForDiag = respRevValid ? (respInst.revision === 0 ? 0 : respInst.revision) : null;
+
+  if (!respRevValid) {
     pushDiag(
       "receipt-response-revision-invalid",
       "response.instance.revision",
@@ -1015,21 +1056,113 @@ export function validateReceiptResponseConsistency(
         `Receipt response.instance.revision (${respInst.revision}) exceeds parent instance revision (${parentRev})`,
       );
     }
-    if (Array.isArray(journalEntries) && journalEntries.length > 0 && receiptCommandId.length > 0) {
-      const matchingJournal = journalEntries.filter(
-        (j) =>
-          isPlainObject(j) &&
-          j.instance_id === receiptInstanceId &&
-          typeof j.command_id === "string" &&
-          j.command_id === receiptCommandId,
+  }
+
+  if (receiptCommandId.length > 0) {
+    if (journalLookupStatus === "failed" || journalLookupError != null) {
+      pushDiag(
+        "receipt-response-journal-lookup-failed",
+        "journal",
+        `Journal lookup failed while validating command "${receiptCommandId}" on instance "${receiptInstanceId}"`,
+        { responseRevision: responseRevisionForDiag, journalRevisions: [] },
       );
-      if (matchingJournal.length === 1) {
-        const jRev = matchingJournal[0].revision;
-        if (typeof jRev === "number" && Number.isSafeInteger(jRev) && jRev >= 0 && respInst.revision !== jRev) {
+    } else if (journalLookupStatus !== "omitted") {
+      if (!Array.isArray(journalEntries)) {
+        pushDiag(
+          "receipt-response-journal-lookup-failed",
+          "journal",
+          `Journal lookup for command "${receiptCommandId}" on instance "${receiptInstanceId}" returned a non-array result`,
+          { responseRevision: responseRevisionForDiag, journalRevisions: [] },
+        );
+      } else if (journalEntries.length > 0) {
+        // Why filter and count malformed rows even on pre-filtered callers: guards against
+        // index bugs, cross-instance leakage, and corrupted non-object/identityless rows.
+        let malformedRowCount = 0;
+        const matchingJournal = [];
+        for (const j of journalEntries) {
+          if (!isPlainObject(j)) {
+            malformedRowCount += 1;
+            continue;
+          }
+          if (
+            typeof j.command_id === "string" &&
+            j.command_id === receiptCommandId &&
+            (typeof j.instance_id !== "string" || j.instance_id.length === 0)
+          ) {
+            malformedRowCount += 1;
+            continue;
+          }
+          if (
+            j.instance_id === receiptInstanceId &&
+            typeof j.command_id === "string" &&
+            j.command_id === receiptCommandId
+          ) {
+            matchingJournal.push(j);
+          }
+        }
+        if (malformedRowCount > 0) {
           pushDiag(
-            "receipt-response-journal-mismatch",
-            "response.instance.revision",
-            `Receipt response.instance.revision (${respInst.revision}) disagrees with journal revision (${jRev}) for command "${receiptCommandId}"`,
+            "receipt-response-journal-malformed",
+            "journal",
+            `Journal lookup for command "${receiptCommandId}" on instance "${receiptInstanceId}" contained ${malformedRowCount} malformed row(s)`,
+            {
+              responseRevision: responseRevisionForDiag,
+              journalRevisions: [],
+              malformedCount: malformedRowCount,
+            },
+          );
+        }
+        if (matchingJournal.length === 1) {
+          const jRevDesc = describeJournalRevision(matchingJournal[0].revision);
+          if (typeof jRevDesc !== "number") {
+            pushDiag(
+              "receipt-response-journal-invalid-revision",
+              "journal",
+              `Journal entry for command "${receiptCommandId}" on instance "${receiptInstanceId}" has invalid revision (${jRevDesc})`,
+              {
+                responseRevision: responseRevisionForDiag,
+                journalRevisions: [jRevDesc],
+                matchingCount: 1,
+              },
+            );
+          } else if (respRevValid && respInst.revision !== jRevDesc) {
+            pushDiag(
+              "receipt-response-journal-mismatch",
+              "response.instance.revision",
+              `Receipt response.instance.revision (${respInst.revision}) disagrees with journal revision (${jRevDesc}) for command "${receiptCommandId}"`,
+              {
+                responseRevision: respInst.revision,
+                journalRevisions: [jRevDesc],
+                matchingCount: 1,
+              },
+            );
+          }
+        } else if (matchingJournal.length >= 2) {
+          // Why not pick first/last: CommitPlan emits at most one journal_entry per (instance_id, command_id).
+          const describedRevs = sortJournalRevisions(
+            matchingJournal.map((j) => describeJournalRevision(j.revision)),
+          );
+          const hasInvalid = describedRevs.some((r) => typeof r !== "number");
+          const validRevs = describedRevs.filter((r) => typeof r === "number");
+          const uniqueValid = new Set(validRevs);
+          const hasMatch = respRevValid && validRevs.includes(respInst.revision);
+          const duplicateKind = hasInvalid
+            ? "duplicate_with_invalid_revision"
+            : uniqueValid.size === 1 && hasMatch
+              ? "duplicate_exact_revision"
+              : hasMatch
+                ? "duplicate_mixed_revisions"
+                : "duplicate_all_mismatched";
+          pushDiag(
+            "receipt-response-journal-duplicate",
+            "journal",
+            `Command "${receiptCommandId}" on instance "${receiptInstanceId}" has ${matchingJournal.length} journal entries (revisions: [${describedRevs.join(", ")}], response revision: ${responseRevisionForDiag}, kind: ${duplicateKind})`,
+            {
+              responseRevision: responseRevisionForDiag,
+              journalRevisions: describedRevs,
+              matchingCount: matchingJournal.length,
+              duplicateKind,
+            },
           );
         }
       }
