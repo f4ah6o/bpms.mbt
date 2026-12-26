@@ -954,8 +954,8 @@ export class IndexedDbBpmsStore {
           });
         }
       }
+      const replaceSet = new Set(replaceInstanceUnitIds);
       if (replaceInstanceUnitIds.length > 0) {
-        const replaceSet = new Set(replaceInstanceUnitIds);
         for (const instId of replaceInstanceUnitIds) {
           instStore.delete(instId);
           const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(instId));
@@ -966,17 +966,22 @@ export class IndexedDbBpmsStore {
           for (const k of oldJournalKeys) journalStore.delete(k);
         }
         for (const r of liveReceipts) {
-          if (typeof r?.instanceId === "string" && replaceSet.has(r.instanceId) && typeof r?.key === "string") {
-            receiptStore.delete(r.key);
+          if (typeof r?.instanceId === "string" && replaceSet.has(r.instanceId)) {
+            if (typeof r?.key === "string") receiptStore.delete(r.key);
+            if (typeof r?.commandId === "string" && r.commandId.length > 0) {
+              receiptStore.delete(makeReceiptKey(r.instanceId, r.commandId));
+            }
           }
         }
       }
       for (const inst of activeUpserts.instances) {
         instStore.put(inst);
-        const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(inst.instance_id));
-        for (const k of oldWorkKeys) workStore.delete(k);
-        const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(inst.instance_id));
-        for (const k of oldTimerKeys) timerStore.delete(k);
+        if (!replaceSet.has(inst.instance_id)) {
+          const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(inst.instance_id));
+          for (const k of oldWorkKeys) workStore.delete(k);
+          const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(inst.instance_id));
+          for (const k of oldTimerKeys) timerStore.delete(k);
+        }
       }
       for (const w of activeUpserts.workItems) {
         workStore.put(w);

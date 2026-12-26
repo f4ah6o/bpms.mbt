@@ -184,16 +184,22 @@ function renderDeployedDefinitions() {
   }
   const versionCounts = new Map();
   for (const def of state.definitions) {
-    const key = `${def.processId ?? ""}@v${def.version ?? ""}`;
-    versionCounts.set(key, (versionCounts.get(key) ?? 0) + 1);
+    if (typeof def.processId === "string" && def.processId.length > 0 && def.version != null) {
+      const key = `${def.processId}@v${def.version}`;
+      versionCounts.set(key, (versionCounts.get(key) ?? 0) + 1);
+    }
   }
   container.innerHTML = state.definitions
     .map((def) => {
-      const key = `${def.processId ?? ""}@v${def.version ?? ""}`;
-      const isCoexisting = (versionCounts.get(key) ?? 0) > 1;
-      const shortDigest = String(def.digest ?? def.xmlDigest ?? def.definitionVersionId ?? "").slice(0, 8);
+      const hasIdentity = typeof def.processId === "string" && def.processId.length > 0 && def.version != null;
+      const key = hasIdentity ? `${def.processId}@v${def.version}` : "";
+      const isCoexisting = hasIdentity && (versionCounts.get(key) ?? 0) > 1;
+      const rawId = String(def.definitionVersionId ?? "");
+      const idHash = rawId.includes(":") ? rawId.slice(rawId.lastIndexOf(":") + 1) : rawId;
+      const shortDigest = String(def.digest || def.xmlDigest || idHash).slice(0, 8);
+      const digestSuffix = shortDigest ? ` · ${escapeHtml(shortDigest)}` : "";
       const versionBadge = isCoexisting
-        ? `<span class="badge badge-running">v${escapeHtml(def.version)} · ${escapeHtml(shortDigest)}</span><span class="badge badge-warn">同版併存</span>`
+        ? `<span class="badge badge-running">v${escapeHtml(def.version)}${digestSuffix}</span> <span class="badge badge-warn">同版併存</span>`
         : `<span class="badge badge-running">v${escapeHtml(def.version)}</span>`;
       return `
       <div class="item-card" data-def-id="${escapeHtml(def.definitionVersionId)}">
@@ -1032,15 +1038,18 @@ async function openRestorePreview(bundle) {
   if (!inspection.ok) {
     state.pendingRestoreBundle = null;
     confirmBtn.disabled = true;
-    const diagItems =
-      Array.isArray(inspection.definitionDiagnostics) && inspection.definitionDiagnostics.length > 0
-        ? inspection.definitionDiagnostics
-            .map(
-              (d) =>
-                `<li><code>${escapeHtml(d.definitionVersionId || "-")}</code> / <code>${escapeHtml(d.element_id || "-")}</code> [${escapeHtml(d.code)}]: ${escapeHtml(d.reason)}</li>`,
-            )
-            .join("")
-        : inspection.errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("");
+    const diags = Array.isArray(inspection.definitionDiagnostics) ? inspection.definitionDiagnostics : [];
+    const diagReasons = new Set(diags.map((d) => d?.reason).filter((r) => typeof r === "string"));
+    const otherErrors = (Array.isArray(inspection.errors) ? inspection.errors : []).filter(
+      (e) => !diagReasons.has(e),
+    );
+    const diagItems = [
+      ...diags.map(
+        (d) =>
+          `<li><code>${escapeHtml(d.definitionVersionId || "-")}</code> / <code>${escapeHtml(d.element_id || "-")}</code> [${escapeHtml(d.code)}]: ${escapeHtml(d.reason)}</li>`,
+      ),
+      ...otherErrors.map((e) => `<li>${escapeHtml(e)}</li>`),
+    ].join("");
     body.innerHTML = `
       <strong style="color:#991b1b;">バックアップファイルに問題があるため復元できません:</strong>
       <ul class="diag-list">${diagItems}</ul>

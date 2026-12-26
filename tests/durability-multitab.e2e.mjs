@@ -502,6 +502,7 @@ async function runMultiTabRaceTest(repoUrl) {
           } catch (err) {
             tamperedRejectedCode = err?.code ?? "unknown";
           }
+          const defsAfterTampered = await db2.listDefinitions();
 
           const preview = await db2.inspectBackup(backup1);
           await db2.importBackup(backup1);
@@ -510,6 +511,11 @@ async function runMultiTabRaceTest(repoUrl) {
             definitionVersionId: dep1.definition.definitionVersionId,
             instanceId: "inst-r5-browser-1",
             commandId: "cmd-r5-browser-1",
+          });
+          const run2 = await rt2.startInstance({
+            definitionVersionId: dep2.definition.definitionVersionId,
+            instanceId: "inst-r5-browser-2",
+            commandId: "cmd-r5-browser-2",
           });
           const nextDep = await rt2.deployDefinition({
             xml: window.__bpms.LIBRARY_RETURN_XML,
@@ -520,17 +526,28 @@ async function runMultiTabRaceTest(repoUrl) {
             tamperedOk: tamperedInspect.ok,
             tamperedDiagCodes: (tamperedInspect.definitionDiagnostics ?? []).map((d) => d.code),
             tamperedRejectedCode,
+            defsAfterTamperedCount: defsAfterTampered.length,
+            defsAfterTamperedOnlyId: defsAfterTampered[0]?.definitionVersionId ?? null,
             previewOk: preview.ok,
             collisionCount: (preview.versionCollisions ?? []).length,
             defsCount: defsAfter.length,
             run1Ok: run1.ok,
             run1DefId: run1.instance?.definition_version_id,
+            run2Ok: run2.ok,
+            run2DefId: run2.instance?.definition_version_id,
             expectedDef1Id: dep1.definition.definitionVersionId,
+            expectedDef2Id: dep2.definition.definitionVersionId,
             nextVersion: nextDep.definition?.version,
           };
         } finally {
           await db1.close();
           await db2.close();
+          try {
+            indexedDB.deleteDatabase(`${baseDbName}_r5_a`);
+            indexedDB.deleteDatabase(`${baseDbName}_r5_b`);
+          } catch {
+            // Ignore cleanup errors
+          }
         }
       },
       { baseDbName: dbName },
@@ -541,11 +558,15 @@ async function runMultiTabRaceTest(repoUrl) {
       `Expected ir-process-id-mismatch diagnostic in browser, got ${JSON.stringify(r5BrowserCheck.tamperedDiagCodes)}`,
     );
     assert.equal(r5BrowserCheck.tamperedRejectedCode, "invalid-backup");
+    assert.equal(r5BrowserCheck.defsAfterTamperedCount, 1);
+    assert.equal(r5BrowserCheck.defsAfterTamperedOnlyId, r5BrowserCheck.expectedDef2Id);
     assert.equal(r5BrowserCheck.previewOk, true);
     assert.equal(r5BrowserCheck.collisionCount, 1);
     assert.equal(r5BrowserCheck.defsCount, 2);
     assert.equal(r5BrowserCheck.run1Ok, true);
     assert.equal(r5BrowserCheck.run1DefId, r5BrowserCheck.expectedDef1Id);
+    assert.equal(r5BrowserCheck.run2Ok, true);
+    assert.equal(r5BrowserCheck.run2DefId, r5BrowserCheck.expectedDef2Id);
     assert.equal(r5BrowserCheck.nextVersion, 2);
 
     // Close entire browser and reopen to verify durable state + contiguous journal revisions

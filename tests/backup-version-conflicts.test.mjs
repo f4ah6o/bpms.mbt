@@ -217,11 +217,17 @@ test("P1 conflict unit integrity: same instance_id with divergent history never 
 
       const backupB = await dbB.exportBackup();
 
-      // 1. Under keep-existing: dbA must retain H1 intact with ZERO H2 receipts or H2 journal entries leaked
+      // 1. Under keep-existing: dbA must retain H1 intact with ZERO H2 receipts, workItems, timers, or journal leaked
       await dbA.importBackup(backupB, { conflictPolicy: "keep-existing" });
       const instAfterKeep = await dbA.getInstance("case-shared-id");
       const journalAfterKeep = await dbA.getJournal("case-shared-id");
+      const workItemsAfterKeep = (await dbA.listWorkItems()).filter((w) => w.instance_id === "case-shared-id");
+      const timersAfterKeep = (await dbA.listPendingTimers()).filter((t) => t.instance_id === "case-shared-id");
       assert.equal(instAfterKeep.revision, 2);
+      assert.equal(workItemsAfterKeep.length, 1);
+      assert.equal(workItemsAfterKeep[0].status, "claimed");
+      assert.equal(workItemsAfterKeep[0].assignee, "counter-a");
+      assert.equal(timersAfterKeep.length, 0);
       assert.equal(
         journalAfterKeep.length,
         2,
@@ -234,13 +240,31 @@ test("P1 conflict unit integrity: same instance_id with divergent history never 
       );
       assert.ok(await dbA.getReceipt("case-shared-id", "cmd-claim-h1"));
 
-      // 2. Under overwrite: dbA must replace the ENTIRE instance unit with H2 (removing stale H1 receipt cmd-claim-h1)
+      // 1b. P0 regression: partial/orphan backup containing only a receipt for existing instance_id must NOT wipe live instance under overwrite
+      const orphanBackup = structuredClone(backupB);
+      orphanBackup.instances = [];
+      orphanBackup.journal = [];
+      await assert.rejects(
+        () => dbA.importBackup(orphanBackup, { conflictPolicy: "overwrite" }),
+        (err) => err?.code === "invalid-backup",
+        `Expected overwrite to reject partial/orphan child records for existing instance in ${kind}`,
+      );
+      assert.equal((await dbA.getInstance("case-shared-id"))?.revision, 2);
+      assert.ok(await dbA.getReceipt("case-shared-id", "cmd-claim-h1"));
+
+      // 2. Under overwrite: dbA must replace the ENTIRE instance unit with H2 (removing stale H1 workItems/receipts)
       await dbA.importBackup(backupB, { conflictPolicy: "overwrite" });
       const instAfterOverwrite = await dbA.getInstance("case-shared-id");
       const journalAfterOverwrite = await dbA.getJournal("case-shared-id");
+      const workItemsAfterOverwrite = (await dbA.listWorkItems()).filter((w) => w.instance_id === "case-shared-id");
+      const timersAfterOverwrite = (await dbA.listPendingTimers()).filter((t) => t.instance_id === "case-shared-id");
       assert.equal(instAfterOverwrite.revision, 3);
       assert.equal(instAfterOverwrite.status, "completed");
       assert.equal(journalAfterOverwrite.length, 3);
+      assert.equal(workItemsAfterOverwrite.length, 1);
+      assert.equal(workItemsAfterOverwrite[0].status, "completed");
+      assert.equal(workItemsAfterOverwrite[0].assignee, "counter-b");
+      assert.equal(timersAfterOverwrite.length, 0);
       assert.equal(
         await dbA.getReceipt("case-shared-id", "cmd-claim-h1"),
         null,

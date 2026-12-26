@@ -1576,12 +1576,15 @@ export async function inspectBackupBundle(
     ) {
       continue;
     }
-    const incomingDigest = digestByDefId.get(incomingDef.definitionVersionId) ?? incomingDef.digest ?? "";
+    const incomingDigest =
+      digestByDefId.get(incomingDef.definitionVersionId) ?? incomingDef.digest ?? incomingDef.xmlDigest ?? "";
     for (const existingDef of existingDefs) {
       if (
+        typeof existingDef?.definitionVersionId === "string" &&
+        existingDef.definitionVersionId.length > 0 &&
         existingDef?.processId === incomingDef.processId &&
         existingDef?.version === incomingDef.version &&
-        existingDef?.definitionVersionId !== incomingDef.definitionVersionId
+        existingDef.definitionVersionId !== incomingDef.definitionVersionId
       ) {
         const key = `existing::${incomingDef.definitionVersionId}::${existingDef.definitionVersionId}`;
         if (!seenVersionCollisionKeys.has(key)) {
@@ -1619,25 +1622,38 @@ export async function inspectBackupBundle(
         b.version === a.version &&
         b.definitionVersionId !== a.definitionVersionId
       ) {
-        const key = `bundle::${a.definitionVersionId}::${b.definitionVersionId}`;
+        const [firstDef, secondDef] =
+          a.definitionVersionId < b.definitionVersionId ? [a, b] : [b, a];
+        const key = `bundle::${firstDef.definitionVersionId}::${secondDef.definitionVersionId}`;
         if (!seenVersionCollisionKeys.has(key)) {
           seenVersionCollisionKeys.add(key);
           versionCollisions.push({
-            processId: a.processId,
-            version: a.version,
-            incomingDefinitionVersionId: a.definitionVersionId,
-            existingDefinitionVersionId: b.definitionVersionId,
-            incomingDigest: digestByDefId.get(a.definitionVersionId) ?? a.digest ?? "",
-            existingDigest: digestByDefId.get(b.definitionVersionId) ?? b.digest ?? "",
+            processId: firstDef.processId,
+            version: firstDef.version,
+            incomingDefinitionVersionId: firstDef.definitionVersionId,
+            existingDefinitionVersionId: secondDef.definitionVersionId,
+            incomingDigest:
+              digestByDefId.get(firstDef.definitionVersionId) ?? firstDef.digest ?? firstDef.xmlDigest ?? "",
+            existingDigest:
+              digestByDefId.get(secondDef.definitionVersionId) ?? secondDef.digest ?? secondDef.xmlDigest ?? "",
             scope: "within-bundle",
           });
           warnings.push(
-            `Backup contains multiple distinct definitions for "${a.processId}" v${a.version} (${a.definitionVersionId} vs ${b.definitionVersionId}); both are preserved by full definitionVersionId`,
+            `Backup contains multiple distinct definitions for "${firstDef.processId}" v${firstDef.version} (${firstDef.definitionVersionId} vs ${secondDef.definitionVersionId}); both are preserved by full definitionVersionId`,
           );
         }
       }
     }
   }
+
+  versionCollisions.sort(
+    (a, b) =>
+      a.scope.localeCompare(b.scope) ||
+      a.processId.localeCompare(b.processId) ||
+      a.version - b.version ||
+      a.incomingDefinitionVersionId.localeCompare(b.incomingDefinitionVersionId) ||
+      a.existingDefinitionVersionId.localeCompare(b.existingDefinitionVersionId),
+  );
 
   // P1 conflict-unit integrity for definitions:
   // Refuse attaching incoming instances to a semantically conflicting existing definitionVersionId
@@ -1666,7 +1682,14 @@ export async function inspectBackupBundle(
     const semanticDiff =
       existingDef.xml !== incomingDef.xml ||
       existingDef.processId !== incomingDef.processId ||
-      canonicalJson(existingDef.ir) !== canonicalJson(incomingDef.ir);
+      (Number.isSafeInteger(existingDef.version) &&
+        Number.isSafeInteger(incomingDef.version) &&
+        existingDef.version !== incomingDef.version) ||
+      (existingDef.ir != null &&
+        incomingDef.ir != null &&
+        existingDef.ir.canonical_ir != null &&
+        incomingDef.ir.canonical_ir != null &&
+        canonicalJson(existingDef.ir) !== canonicalJson(incomingDef.ir));
     if (!semanticDiff) continue;
     if (conflictPolicy !== "overwrite") {
       const incomingRefs = incomingInstancesByDefId.get(incomingDef.definitionVersionId) ?? [];
@@ -1766,15 +1789,35 @@ export async function inspectBackupBundle(
   const existingUnits = collectInstanceUnits(currentSnapshot);
   const incomingUnits = collectInstanceUnits(classification.activeRecords);
   const conflictingInstanceIds = new Set();
+  const replaceInstanceUnitIds = [];
   for (const [instId, incomingUnit] of incomingUnits.entries()) {
     const existingUnit = existingUnits.get(instId);
     if (!existingUnit) continue;
     if (serializeInstanceUnit(existingUnit) !== serializeInstanceUnit(incomingUnit)) {
+      if (conflictPolicy === "overwrite" && incomingUnit.instances.size === 0 && existingUnit.instances.size > 0) {
+        errors.push(
+          `Backup contains partial/orphan records for existing instance "${instId}" without an instance record; refusing destructive overwrite`,
+        );
+        continue;
+      }
       conflictingInstanceIds.add(instId);
+      if (conflictPolicy === "overwrite" && incomingUnit.instances.size > 0) {
+        replaceInstanceUnitIds.push(instId);
+      }
     }
   }
-  const replaceInstanceUnitIds =
-    conflictPolicy === "overwrite" ? Array.from(conflictingInstanceIds).sort() : [];
+  if (errors.length > 0) {
+    return createInvalidBackupInspection(errors, {
+      format: bundle.format,
+      warnings,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      versionCollisions,
+    });
+  }
+  replaceInstanceUnitIds.sort();
 
   const activeUpserts = createEmptySnapshot();
   const activeCounts = createEmptyCounts();
