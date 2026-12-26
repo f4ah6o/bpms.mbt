@@ -1564,6 +1564,49 @@ export async function inspectBackupBundle(
   }
   classification.activeRecords.definitions = validatedActiveDefinitions;
 
+  // Enforce post-quarantine parent-instance referential integrity for all active child stores.
+  // Orphan child records must never be imported into an empty DB or mechanically attached to
+  // an existing DB's unrelated instance history under either keep-existing or overwrite.
+  const activeInstanceIds = new Set(
+    classification.activeRecords.instances
+      .map((inst) => getRecordPrimaryKey("instances", inst))
+      .filter((id) => typeof id === "string" && id.length > 0),
+  );
+  const CHILD_INSTANCE_STORES = [
+    { storeName: "receipts", idField: "instanceId", label: "Receipt" },
+    { storeName: "journal", idField: "instance_id", label: "Journal entry" },
+    { storeName: "workItems", idField: "instance_id", label: "Work item" },
+    { storeName: "timers", idField: "instance_id", label: "Timer" },
+  ];
+  for (const { storeName, idField, label } of CHILD_INSTANCE_STORES) {
+    for (const rec of classification.activeRecords[storeName]) {
+      const parentInstId = typeof rec?.[idField] === "string" ? rec[idField] : "";
+      const recId = getRecordPrimaryKey(storeName, rec) ?? "";
+      if (!parentInstId || !activeInstanceIds.has(parentInstId)) {
+        const reason = `${label} "${recId}" references missing parent instance "${parentInstId}" in backup`;
+        missingReferences.push({
+          store: storeName,
+          id: recId,
+          instanceId: parentInstId,
+          code: "missing-parent-instance",
+          reason,
+        });
+        errors.push(reason);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return createInvalidBackupInspection(errors, {
+      format: bundle.format,
+      warnings,
+      duplicates,
+      conflicts,
+      missingReferences,
+      definitionDiagnostics,
+      versionCollisions,
+    });
+  }
+
   // Detect cross-DB same (processId, version) coexistence with distinct definitionVersionId
   const existingDefs = currentSnapshot?.definitions ?? [];
   const seenVersionCollisionKeys = new Set();
@@ -2060,6 +2103,30 @@ export class MemoryBpmsStore {
     return null;
   }
 
+  async getReceiptWithInstance(instanceId, commandId) {
+    if (
+      typeof instanceId !== "string" ||
+      instanceId.length === 0 ||
+      typeof commandId !== "string" ||
+      commandId.length === 0
+    ) {
+      return { receipt: null, instance: null };
+    }
+    const key = makeReceiptKey(instanceId, commandId);
+    const rec = this.receipts.get(key);
+    const legacyRec = this.receipts.get(`${instanceId}::${commandId}`);
+    const matchedReceipt = matchesReceiptIdentity(rec, instanceId, commandId)
+      ? rec
+      : matchesReceiptIdentity(legacyRec, instanceId, commandId)
+        ? legacyRec
+        : null;
+    const inst = this.instances.get(instanceId) ?? null;
+    return {
+      receipt: matchedReceipt ? structuredClone(matchedReceipt) : null,
+      instance: inst ? structuredClone(inst) : null,
+    };
+  }
+
   async migrateReceiptKeys() {
     const plan = planReceiptKeyMigration(Array.from(this.receipts.values()));
     if (!plan.ok) {
@@ -2265,6 +2332,22 @@ export class MemoryBpmsStore {
           ok: false,
           error_code: "command-id-conflict",
           error_message: `Command ID ${commandId} reused with different payload`,
+        };
+      }
+      const currentForReplay = this.instances.get(instanceId);
+      if (!currentForReplay) {
+        return {
+          ok: false,
+          error_code: "orphan-receipt-conflict",
+          error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
+          diagnostics: [
+            {
+              code: "orphan-receipt-conflict",
+              instanceId,
+              commandId,
+              reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
+            },
+          ],
         };
       }
       return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };

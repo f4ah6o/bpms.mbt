@@ -1039,14 +1039,24 @@ async function openRestorePreview(bundle) {
     state.pendingRestoreBundle = null;
     confirmBtn.disabled = true;
     const diags = Array.isArray(inspection.definitionDiagnostics) ? inspection.definitionDiagnostics : [];
-    const diagReasons = new Set(diags.map((d) => d?.reason).filter((r) => typeof r === "string"));
+    const missingParentRefs = (Array.isArray(inspection.missingReferences) ? inspection.missingReferences : []).filter(
+      (m) => m && typeof m.code === "string" && typeof m.reason === "string",
+    );
+    const structuredReasons = new Set([
+      ...diags.map((d) => d?.reason).filter((r) => typeof r === "string"),
+      ...missingParentRefs.map((m) => m?.reason).filter((r) => typeof r === "string"),
+    ]);
     const otherErrors = (Array.isArray(inspection.errors) ? inspection.errors : []).filter(
-      (e) => !diagReasons.has(e),
+      (e) => !structuredReasons.has(e),
     );
     const diagItems = [
       ...diags.map(
         (d) =>
           `<li><code>${escapeHtml(d.definitionVersionId || "-")}</code> / <code>${escapeHtml(d.element_id || "-")}</code> [${escapeHtml(d.code)}]: ${escapeHtml(d.reason)}</li>`,
+      ),
+      ...missingParentRefs.map(
+        (m) =>
+          `<li><code>${escapeHtml(m.store || "-")}</code> / <code>${escapeHtml(m.instanceId || "-")}</code> [${escapeHtml(m.code)}]: ${escapeHtml(m.reason)}</li>`,
       ),
       ...otherErrors.map((e) => `<li>${escapeHtml(e)}</li>`),
     ].join("");

@@ -15,6 +15,56 @@ function invokeKernel(payload) {
   return JSON.parse(bpms_invoke(JSON.stringify(payload)));
 }
 
+async function readReceiptAndInstance(store, instanceId, commandId) {
+  if (typeof store.getReceiptWithInstance === "function") {
+    return store.getReceiptWithInstance(instanceId, commandId);
+  }
+  const receipt = await store.getReceipt(instanceId, commandId);
+  if (!receipt) return { receipt: null, instance: null };
+  const instance = await store.getInstance(instanceId);
+  return { receipt, instance };
+}
+
+function resolveExistingReceiptReplay(
+  instanceId,
+  commandId,
+  existingReceipt,
+  existingInst,
+  payloadHash,
+  legacyPayloadHash,
+) {
+  const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
+  const check = invokeKernel({
+    op: "check_receipt",
+    existing_state: existingReceipt.state,
+    existing_hash: existingReceipt.payloadHash,
+    incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
+  });
+  if (check.status === "replay") {
+    if (!existingInst) {
+      return {
+        ok: false,
+        error_code: "orphan-receipt-conflict",
+        error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
+        diagnostics: [
+          {
+            code: "orphan-receipt-conflict",
+            instanceId,
+            commandId,
+            reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
+          },
+        ],
+      };
+    }
+    return { ...structuredClone(existingReceipt.response), ok: true, replayed: true };
+  }
+  return {
+    ok: false,
+    error_code: "command-id-conflict",
+    error_message: `Command ${commandId} reused with different payload`,
+  };
+}
+
 function deepFreeze(value) {
   if (value === null || typeof value !== "object") return value;
   Object.freeze(value);
@@ -385,23 +435,20 @@ export class BpmsRuntime {
     const observedTimeMs = this.clock();
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
-      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
-      const check = invokeKernel({
-        op: "check_receipt",
-        existing_state: existingReceipt.state,
-        existing_hash: existingReceipt.payloadHash,
-        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
-      });
-      if (check.status === "replay") {
-        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
-      }
-      return {
-        ok: false,
-        error_code: "command-id-conflict",
-        error_message: `Command ${commandId} reused with different payload`,
-      };
+      return resolveExistingReceiptReplay(
+        instanceId,
+        commandId,
+        existingReceipt,
+        existingInstForReplay,
+        payloadHash,
+        legacyPayloadHash,
+      );
     }
 
     const selectedFlows = (def.ir?.flows ?? []).map((f) => f.id);
@@ -457,28 +504,33 @@ export class BpmsRuntime {
     const commandPayload = deepFreeze({ op: "claim", instanceId, activationId, actor, actorRole });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
-      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
-      const check = invokeKernel({
-        op: "check_receipt",
-        existing_state: existingReceipt.state,
-        existing_hash: existingReceipt.payloadHash,
-        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
-      });
-      if (check.status === "replay") {
-        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
-      }
-      return {
-        ok: false,
-        error_code: "command-id-conflict",
-        error_message: `Command ${commandId} reused with different payload`,
-      };
+      return resolveExistingReceiptReplay(
+        instanceId,
+        commandId,
+        existingReceipt,
+        existingInstForReplay,
+        payloadHash,
+        legacyPayloadHash,
+      );
     }
 
     const inst = await this.store.getInstance(instanceId);
     if (!inst) {
       return { ok: false, error_code: "instance-not-found", error_message: `Instance not found: ${instanceId}` };
+    }
+    const def = await this.store.getDefinition(inst.definition_version_id);
+    if (!def) {
+      return {
+        ok: false,
+        error_code: "definition-missing",
+        error_message: `Pinned definition missing: ${inst.definition_version_id}`,
+      };
     }
     const targetRev = expectedRevision ?? inst.revision;
     const observedTimeMs = this.clock();
@@ -550,23 +602,20 @@ export class BpmsRuntime {
     });
     const payloadHash = await hashCommandPayload(commandPayload);
     const legacyPayloadHash = hashPayload(commandPayload);
-    const existingReceipt = await this.store.getReceipt(instanceId, commandId);
+    const { receipt: existingReceipt, instance: existingInstForReplay } = await readReceiptAndInstance(
+      this.store,
+      instanceId,
+      commandId,
+    );
     if (existingReceipt) {
-      const matched = matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash);
-      const check = invokeKernel({
-        op: "check_receipt",
-        existing_state: existingReceipt.state,
-        existing_hash: existingReceipt.payloadHash,
-        incoming_hash: matched ? existingReceipt.payloadHash : payloadHash,
-      });
-      if (check.status === "replay") {
-        return { ok: true, replayed: true, ...structuredClone(existingReceipt.response) };
-      }
-      return {
-        ok: false,
-        error_code: "command-id-conflict",
-        error_message: `Command ${commandId} reused with different payload`,
-      };
+      return resolveExistingReceiptReplay(
+        instanceId,
+        commandId,
+        existingReceipt,
+        existingInstForReplay,
+        payloadHash,
+        legacyPayloadHash,
+      );
     }
 
     for (let attempt = 0; attempt < 3; attempt++) {
