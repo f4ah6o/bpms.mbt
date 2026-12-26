@@ -710,12 +710,29 @@ export class IndexedDbBpmsStore {
       ? rawExistingReceipt
       : null;
     if (existingReceipt) {
-      await done;
       if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
+        await done;
         return {
           ok: false,
           error_code: "command-id-conflict",
           error_message: `Command ID ${commandId} reused with different payload`,
+        };
+      }
+      const currentForReplay = await reqPromise(instStore.get(instanceId));
+      await done;
+      if (!currentForReplay) {
+        return {
+          ok: false,
+          error_code: "orphan-receipt-conflict",
+          error_message: `Receipt for command ${commandId} exists without parent instance ${instanceId}`,
+          diagnostics: [
+            {
+              code: "orphan-receipt-conflict",
+              instanceId,
+              commandId,
+              reason: `Cannot replay command "${commandId}" because parent instance "${instanceId}" is missing from storage`,
+            },
+          ],
         };
       }
       return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };

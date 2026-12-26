@@ -569,6 +569,129 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r5BrowserCheck.run2DefId, r5BrowserCheck.expectedDef2Id);
     assert.equal(r5BrowserCheck.nextVersion, 2);
 
+    // Race 6 (Round 6): Real-browser IndexedDB verification of orphan child-record backup rejection,
+    // pre-existing orphan receipt conflict refusal, and legitimate post-restore replay
+    const r6BrowserCheck = await tabA.evaluate(
+      async ({ baseDbName }) => {
+        const srcDb = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r6_src`,
+          channelName: `ch_${baseDbName}_r6_src`,
+        });
+        const dstDb = new window.__bpms.IndexedDbBpmsStore({
+          dbName: `${baseDbName}_r6_dst`,
+          channelName: `ch_${baseDbName}_r6_dst`,
+        });
+        try {
+          const srcRt = new window.__bpms.BpmsRuntime({ store: srcDb, clock: () => 1_950_000_000_000 });
+          const dep = await srcRt.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML, label: "Browser R6 Return" });
+          const started = await srcRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r6-browser-1",
+            commandId: "cmd-r6-browser-1",
+            actor: "patron-r6",
+          });
+          const fullBackup = await srcDb.exportBackup();
+          const orphanBackup = structuredClone(fullBackup);
+          orphanBackup.instances = [];
+
+          const orphanInspect = await dstDb.inspectBackup(orphanBackup);
+          let orphanImportErrCode = null;
+          try {
+            await dstDb.importBackup(orphanBackup);
+          } catch (err) {
+            orphanImportErrCode = err?.code ?? "unknown";
+          }
+          const instCountAfterOrphan = (await dstDb.listInstances()).length;
+          const defCountAfterOrphan = (await dstDb.listDefinitions()).length;
+
+          // Restore full valid backup -> legitimate replay must succeed
+          await dstDb.importBackup(fullBackup);
+          const dstRt = new window.__bpms.BpmsRuntime({ store: dstDb, clock: () => 1_950_000_005_000 });
+          const legitReplay = await dstRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r6-browser-1",
+            commandId: "cmd-r6-browser-1",
+            actor: "patron-r6",
+          });
+
+          // Inject a pre-existing orphan receipt directly into dstDb -> must return orphan-receipt-conflict
+          const orphanCmdPayload = {
+            op: "start",
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r6-preexisting-orphan",
+            actor: "patron-r6",
+            variables: {},
+          };
+          const orphanHash = await window.__bpms.hashCommandPayload(orphanCmdPayload);
+          const orphanKey = window.__bpms.makeReceiptKey("inst-r6-preexisting-orphan", "cmd-r6-preexisting-orphan");
+          const rawDb = await dstDb.open();
+          const tx = rawDb.transaction(["receipts"], "readwrite");
+          tx.objectStore("receipts").put({
+            key: orphanKey,
+            instanceId: "inst-r6-preexisting-orphan",
+            commandId: "cmd-r6-preexisting-orphan",
+            payloadHash: orphanHash,
+            hashVersion: "sha256-v1",
+            state: "completed",
+            response: { instance: { instance_id: "inst-r6-preexisting-orphan", revision: 1 }, transitions: [] },
+          });
+          await new Promise((res, rej) => {
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+          });
+
+          const orphanReplayRes = await dstRt.startInstance({
+            definitionVersionId: dep.definition.definitionVersionId,
+            instanceId: "inst-r6-preexisting-orphan",
+            commandId: "cmd-r6-preexisting-orphan",
+            actor: "patron-r6",
+            variables: {},
+          });
+          const orphanInstAfter = await dstDb.getInstance("inst-r6-preexisting-orphan");
+          const orphanReceiptStillPresent = Boolean(
+            await dstDb.getReceipt("inst-r6-preexisting-orphan", "cmd-r6-preexisting-orphan"),
+          );
+
+          return {
+            startedOk: started.ok,
+            orphanInspectOk: orphanInspect.ok,
+            orphanMissingCodes: (orphanInspect.missingReferences ?? []).map((m) => m.code),
+            orphanImportErrCode,
+            instCountAfterOrphan,
+            defCountAfterOrphan,
+            legitReplayOk: legitReplay.ok,
+            legitReplayFlag: legitReplay.replayed,
+            orphanReplayOk: orphanReplayRes.ok,
+            orphanReplayCode: orphanReplayRes.error_code ?? null,
+            orphanInstAfter,
+            orphanReceiptStillPresent,
+          };
+        } finally {
+          await srcDb.close();
+          await dstDb.close();
+          try {
+            indexedDB.deleteDatabase(`${baseDbName}_r6_src`);
+            indexedDB.deleteDatabase(`${baseDbName}_r6_dst`);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      },
+      { baseDbName: dbName },
+    );
+    assert.equal(r6BrowserCheck.startedOk, true);
+    assert.equal(r6BrowserCheck.orphanInspectOk, false, "Browser IndexedDB must reject orphan-receipt backup");
+    assert.ok(r6BrowserCheck.orphanMissingCodes.includes("missing-parent-instance"));
+    assert.equal(r6BrowserCheck.orphanImportErrCode, "invalid-backup");
+    assert.equal(r6BrowserCheck.instCountAfterOrphan, 0);
+    assert.equal(r6BrowserCheck.defCountAfterOrphan, 0);
+    assert.equal(r6BrowserCheck.legitReplayOk, true);
+    assert.equal(r6BrowserCheck.legitReplayFlag, true);
+    assert.equal(r6BrowserCheck.orphanReplayOk, false, "Pre-existing orphan receipt must never replay as ok:true");
+    assert.equal(r6BrowserCheck.orphanReplayCode, "orphan-receipt-conflict");
+    assert.equal(r6BrowserCheck.orphanInstAfter, null);
+    assert.equal(r6BrowserCheck.orphanReceiptStillPresent, true);
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 
