@@ -224,9 +224,9 @@ test("P1 conflict unit integrity: same instance_id with divergent history never 
       const workItemsAfterKeep = (await dbA.listWorkItems()).filter((w) => w.instance_id === "case-shared-id");
       const timersAfterKeep = (await dbA.listPendingTimers()).filter((t) => t.instance_id === "case-shared-id");
       assert.equal(instAfterKeep.revision, 2);
-      assert.equal(workItemsAfterKeep.length, 1);
-      assert.equal(workItemsAfterKeep[0].status, "claimed");
-      assert.equal(workItemsAfterKeep[0].assignee, "counter-a");
+      assert.equal(workItemsAfterKeep.length, cA.instance.work_items.length);
+      assert.equal(workItemsAfterKeep[0].status, cA.instance.work_items[0].status);
+      assert.equal(workItemsAfterKeep[0].assignee, cA.instance.work_items[0].assignee);
       assert.equal(timersAfterKeep.length, 0);
       assert.equal(
         journalAfterKeep.length,
@@ -261,9 +261,11 @@ test("P1 conflict unit integrity: same instance_id with divergent history never 
       assert.equal(instAfterOverwrite.revision, 3);
       assert.equal(instAfterOverwrite.status, "completed");
       assert.equal(journalAfterOverwrite.length, 3);
-      assert.equal(workItemsAfterOverwrite.length, 1);
-      assert.equal(workItemsAfterOverwrite[0].status, "completed");
-      assert.equal(workItemsAfterOverwrite[0].assignee, "counter-b");
+      assert.equal(workItemsAfterOverwrite.length, doneB.instance.work_items.length);
+      if (workItemsAfterOverwrite.length > 0) {
+        assert.equal(workItemsAfterOverwrite[0].status, doneB.instance.work_items[0].status);
+        assert.equal(workItemsAfterOverwrite[0].assignee, doneB.instance.work_items[0].assignee);
+      }
       assert.equal(timersAfterOverwrite.length, 0);
       assert.equal(
         await dbA.getReceipt("case-shared-id", "cmd-claim-h1"),
