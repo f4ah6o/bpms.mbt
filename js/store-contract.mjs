@@ -2651,6 +2651,192 @@ class IndexedInstanceChildMap extends Map {
   }
 }
 
+/**
+ * Secondary-indexed Map for `MemoryBpmsStore.workItems`.
+ * Extends Round 9 `IndexedInstanceChildMap` with `#byRole`, `#byStatus`, and
+ * `#byRoleStatus` (`JSON.stringify([role, status])`) buckets, `#indexedMeta`
+ * for mutation-safe unindexing, and `#insertSeq` monotonic sequence numbers
+ * so equal-`created_at_ms` ties preserve primary `Map` insertion order even
+ * after in-place role or status updates.
+ *
+ * Why not rebuild a query cache on reads: write-maintained buckets keep
+ * steady-state `(role, status)`, `role`-only, and `status`-only queries at
+ * O(matches log matches) with 0 primary Map iterations and 0 wasted clones.
+ * Why not encode `(role, status)` with a delimiter like `::`: JSON array keys
+ * cannot collide when role or status values contain delimiters.
+ */
+class IndexedWorkItemMap extends IndexedInstanceChildMap {
+  #byRole = new Map();
+  #byStatus = new Map();
+  #byRoleStatus = new Map();
+  #indexedMeta = new Map();
+  #insertSeq = new Map();
+  #nextSeq = 0;
+
+  constructor(entries = undefined) {
+    // Call super() with no args so subclass private fields initialize before set() runs.
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) {
+        this.set(k, v);
+      }
+    }
+  }
+
+  set(key, value) {
+    if (this.has(key)) {
+      this.#unindexWorkItem(key);
+    } else {
+      this.#insertSeq.set(key, this.#nextSeq++);
+    }
+    super.set(key, value);
+    this.#indexWorkItem(key, value);
+    return this;
+  }
+
+  delete(key) {
+    if (!this.has(key)) return false;
+    this.#unindexWorkItem(key);
+    this.#insertSeq.delete(key);
+    return super.delete(key);
+  }
+
+  clear() {
+    this.#byRole.clear();
+    this.#byStatus.clear();
+    this.#byRoleStatus.clear();
+    this.#indexedMeta.clear();
+    this.#insertSeq.clear();
+    this.#nextSeq = 0;
+    super.clear();
+  }
+
+  deleteByInstance(instanceId) {
+    // Base deleteByInstance() calls Map.prototype.delete directly, so unindex work-item buckets first.
+    const keys = this.getKeysByInstance(instanceId);
+    if (keys.length === 0) return 0;
+    for (const key of keys) {
+      this.#unindexWorkItem(key);
+      this.#insertSeq.delete(key);
+    }
+    return super.deleteByInstance(instanceId);
+  }
+
+  getWorkItemIndexStats() {
+    return {
+      byRoleBuckets: this.#byRole.size,
+      byStatusBuckets: this.#byStatus.size,
+      byRoleStatusBuckets: this.#byRoleStatus.size,
+      indexedCount: this.#indexedMeta.size,
+      insertSeqCount: this.#insertSeq.size,
+    };
+  }
+
+  queryWorkItems({ role = null, status = null } = {}) {
+    const hasRole = Boolean(role) && role !== "admin";
+    const hasStatus = Boolean(status);
+
+    // Unfiltered (or admin without status) needs every work item; avoid unnecessary index overhead.
+    if (!hasRole && !hasStatus) {
+      return Array.from(super.values())
+        .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+        .map((w) => structuredClone(w));
+    }
+
+    // Preserve exact JS `===` behavior for unusual truthy non-string filter inputs.
+    if ((hasRole && typeof role !== "string") || (hasStatus && typeof status !== "string")) {
+      return Array.from(super.values())
+        .filter((w) => (!hasRole || w.candidate_role === role) && (!hasStatus || w.status === status))
+        .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+        .map((w) => structuredClone(w));
+    }
+
+    let bucket;
+    if (hasRole && hasStatus) {
+      bucket = this.#byRoleStatus.get(JSON.stringify([role, status]));
+    } else if (hasRole) {
+      bucket = this.#byRole.get(role);
+    } else {
+      bucket = this.#byStatus.get(status);
+    }
+    if (!bucket || bucket.size === 0) {
+      return [];
+    }
+
+    const pairs = [];
+    for (const key of bucket) {
+      const row = super.get(key);
+      if (!isPlainObject(row)) continue;
+      if (hasRole && row.candidate_role !== role) continue;
+      if (hasStatus && row.status !== status) continue;
+      pairs.push({ row, seq: this.#insertSeq.get(key) ?? 0 });
+    }
+    pairs.sort((a, b) => {
+      const diff = (b.row.created_at_ms ?? 0) - (a.row.created_at_ms ?? 0);
+      return diff !== 0 ? diff : a.seq - b.seq;
+    });
+    return pairs.map((p) => structuredClone(p.row));
+  }
+
+  #addToBucket(map, bucketKey, key) {
+    let bucket = map.get(bucketKey);
+    if (!bucket) {
+      bucket = new Set();
+      map.set(bucketKey, bucket);
+    }
+    bucket.add(key);
+  }
+
+  #removeFromBucket(map, bucketKey, key) {
+    const bucket = map.get(bucketKey);
+    if (!bucket) return;
+    bucket.delete(key);
+    if (bucket.size === 0) {
+      map.delete(bucketKey);
+    }
+  }
+
+  #indexWorkItem(key, row) {
+    if (!isPlainObject(row)) return;
+    const role =
+      typeof row.candidate_role === "string" && row.candidate_role.length > 0
+        ? row.candidate_role
+        : null;
+    const status =
+      typeof row.status === "string" && row.status.length > 0 ? row.status : null;
+    if (role === null && status === null) return;
+
+    if (role !== null) {
+      this.#addToBucket(this.#byRole, role, key);
+    }
+    if (status !== null) {
+      this.#addToBucket(this.#byStatus, status, key);
+    }
+    let pairKey = null;
+    if (role !== null && status !== null) {
+      pairKey = JSON.stringify([role, status]);
+      this.#addToBucket(this.#byRoleStatus, pairKey, key);
+    }
+    this.#indexedMeta.set(key, { role, status, pairKey });
+  }
+
+  #unindexWorkItem(key) {
+    // Use recorded coordinates rather than live row fields so in-place mutations cannot leak buckets.
+    const meta = this.#indexedMeta.get(key);
+    if (!meta) return;
+    this.#indexedMeta.delete(key);
+    if (meta.role !== null) {
+      this.#removeFromBucket(this.#byRole, meta.role, key);
+    }
+    if (meta.status !== null) {
+      this.#removeFromBucket(this.#byStatus, meta.status, key);
+    }
+    if (meta.pairKey !== null) {
+      this.#removeFromBucket(this.#byRoleStatus, meta.pairKey, key);
+    }
+  }
+}
+
 export function compareDueTimers(a, b) {
   const da = a.due_at_ms;
   const db = b.due_at_ms;
@@ -2831,7 +3017,7 @@ export class MemoryBpmsStore {
   constructor() {
     this.definitions = new Map();
     this.instances = new Map();
-    this.workItems = new IndexedInstanceChildMap();
+    this.workItems = new IndexedWorkItemMap();
     this.timers = new IndexedTimerMap();
     this.receipts = new Map();
     this.journal = new IndexedJournalMap();
@@ -2924,10 +3110,7 @@ export class MemoryBpmsStore {
   }
 
   async listWorkItems({ role = null, status = null } = {}) {
-    return Array.from(this.workItems.values())
-      .filter((w) => (!role || role === "admin" || w.candidate_role === role) && (!status || w.status === status))
-      .map((w) => structuredClone(w))
-      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
+    return this.workItems.queryWorkItems({ role, status });
   }
 
   async listPendingTimers(nowMs = Infinity) {
