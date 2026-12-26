@@ -54,6 +54,9 @@ jobs:
       - name: Run R9 interleaved workItems/timers benchmark (base vs head)
         run: npm run bench:workitem-timer -- --base-sha 5d9e20b28ae028cf1f8f2da6047b9174685e4298 --rounds 2 --out bench-r9.json
 
+      - name: Run R10 interleaved due-timers benchmark (base vs head)
+        run: npm run bench:due-timers -- --base-sha 22480d5d6f6f96cf1f8f2da6047b9174685e4298 --rounds 2 --out bench-r10.json
+
       - name: Build static site
         env:
           GITHUB_SHA: ${{ github.sha }}
