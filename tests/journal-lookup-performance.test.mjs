@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   DB_SCHEMA_VERSION,
   IndexedDbBpmsStore,
+  MIGRATION_V4_META_KEY,
   MemoryBpmsStore,
   hashCommandPayload,
   inspectBackupBundle,
@@ -184,4 +185,225 @@ test("P2 MemoryBpmsStore & inspectBackupBundle: zero journal reads/clones on new
   assert.equal(insp.ok, true);
   assert.equal(metrics.receiptsChecked, N, "inspectBackupBundle must track receiptsChecked");
   assert.equal(metrics.journalRowsVisited, N, "inspectBackupBundle must visit O(R) matched rows, not O(R * J)");
+});
+
+function seedV3Database(dbName, { instances = [], receipts = [], journal = [] }) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 3);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+      db.createObjectStore("instances", { keyPath: "instance_id" });
+      const ws = db.createObjectStore("workItems", { keyPath: "key" });
+      ws.createIndex("by_instance", "instance_id", { unique: false });
+      ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+      const ts = db.createObjectStore("timers", { keyPath: "key" });
+      ts.createIndex("by_instance", "instance_id", { unique: false });
+      ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+      db.createObjectStore("receipts", { keyPath: "key" });
+      const js = db.createObjectStore("journal", { keyPath: "key" });
+      js.createIndex("by_instance", "instance_id", { unique: false });
+      db.createObjectStore("meta", { keyPath: "key" });
+      const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+      as.createIndex("by_store", "store", { unique: false });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(["instances", "receipts", "journal"], "readwrite");
+      for (const i of instances) tx.objectStore("instances").put(i);
+      for (const r of receipts) tx.objectStore("receipts").put(r);
+      for (const j of journal) tx.objectStore("journal").put(j);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+test("P2 IndexedDB v3 -> v4 migration: preserves all rows & duplicates, handles interrupted upgrade, reopen, versionchange, blocked, and VersionError", async () => {
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const dbMig = `test_r8_v3v4_mig_${suffix}`;
+  const dbBlocked = `test_r8_v3v4_blk_${suffix}`;
+  const dbVc = `test_r8_v3v4_vc_${suffix}`;
+  const dbFuture = `test_r8_v3v4_v5_${suffix}`;
+  await Promise.all([deleteDb(dbMig), deleteDb(dbBlocked), deleteDb(dbVc), deleteDb(dbFuture)]);
+
+  try {
+    const payloadHash = await hashCommandPayload({ op: "v3" });
+    await seedV3Database(dbMig, {
+      instances: [
+        {
+          instance_id: "inst-v3",
+          definition_version_id: "def@v1-00000000",
+          status: "running",
+          revision: 3,
+          work_items: [],
+          timers: [],
+        },
+      ],
+      receipts: [
+        {
+          key: makeReceiptKey("inst-v3", "cmd-dup"),
+          instanceId: "inst-v3",
+          commandId: "cmd-dup",
+          payloadHash,
+          hashVersion: "sha256-v1",
+          state: "completed",
+          response: {
+            instance: { instance_id: "inst-v3", definition_version_id: "def@v1-00000000", revision: 1, status: "running" },
+            transitions: [],
+          },
+        },
+      ],
+      journal: [
+        { key: "inst-v3::00000001", instance_id: "inst-v3", revision: 1, command_id: "cmd-dup" },
+        { key: "inst-v3::00000002", instance_id: "inst-v3", revision: 2, command_id: "cmd-dup" },
+        { key: "inst-v3::00000003", instance_id: "inst-v3", revision: 3 }, // legacy row omitting command_id
+      ],
+    });
+
+    // 1. Interrupted v3 -> v4 upgrade rolls back cleanly to v3
+    const storeMig = new IndexedDbBpmsStore({ dbName: dbMig, channelName: `ch_${dbMig}` });
+    storeMig.onBeforeUpgradeCommit = (tx) => tx.abort();
+    await assert.rejects(() => storeMig.open());
+
+    const v3AfterAbort = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbMig, 3);
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(["journal"], "readonly");
+        const hasIdx = tx.objectStore("journal").indexNames.contains("by_instance_command");
+        const getAll = tx.objectStore("journal").getAll();
+        getAll.onsuccess = () => {
+          const count = getAll.result.length;
+          db.close();
+          resolve({ version: db.version, hasIdx, count });
+        };
+        getAll.onerror = () => reject(getAll.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    assert.equal(v3AfterAbort.version, 3);
+    assert.equal(v3AfterAbort.hasIdx, false);
+    assert.equal(v3AfterAbort.count, 3);
+
+    // 2. Retry v3 -> v4 succeeds, preserves all 3 rows, and detects duplicate command_id via by_instance_command
+    storeMig.onBeforeUpgradeCommit = null;
+    const allJournal = await storeMig.getJournal("inst-v3");
+    assert.equal(allJournal.length, 3, "All existing journal rows (including legacy row without command_id) must be preserved");
+    const v4Meta = await storeMig.getMeta(MIGRATION_V4_META_KEY);
+    assert.equal(v4Meta?.status, "completed");
+    assert.equal(v4Meta?.fromVersion, 3);
+    assert.equal(v4Meta?.schemaVersion, 4);
+
+    const dupCommit = await storeMig.commitPlan({
+      instanceId: "inst-v3",
+      commandId: "cmd-dup",
+      payloadHash,
+      expectedRevision: 0,
+      nextInstance: { instance_id: "inst-v3", revision: 1, work_items: [], timers: [] },
+      journalEntry: null,
+      response: { instance: { instance_id: "inst-v3", revision: 1 } },
+    });
+    assert.equal(dupCommit.ok, false);
+    assert.equal(dupCommit.error_code, "receipt-response-conflict");
+    assert.equal(dupCommit.diagnostics[0].code, "receipt-response-journal-duplicate");
+
+    // 3. Reopen at v4 succeeds cleanly without re-upgrading
+    await storeMig.close();
+    const storeReopen = new IndexedDbBpmsStore({ dbName: dbMig, channelName: `ch_${dbMig}_2` });
+    const reopenedJournal = await storeReopen.getJournal("inst-v3");
+    assert.equal(reopenedJournal.length, 3);
+    await storeReopen.close();
+
+    // 4. Multi-tab blocked + versionchange on v3 -> v4
+    await seedV3Database(dbBlocked, { journal: [{ key: "i::00000001", instance_id: "i", revision: 1, command_id: "c1" }] });
+    const blockingV3 = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbBlocked, 3);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let vcSeen = false;
+    blockingV3.onversionchange = () => {
+      vcSeen = true;
+    };
+    let blockedSeen = false;
+    const storeBlk = new IndexedDbBpmsStore({
+      dbName: dbBlocked,
+      channelName: `ch_${dbBlocked}`,
+      onBlocked: () => {
+        blockedSeen = true;
+      },
+    });
+    await assert.rejects(() => storeBlk.open(), (err) => err?.code === "db-blocked");
+    assert.equal(vcSeen, true);
+    assert.equal(blockedSeen, true);
+    blockingV3.close();
+    await storeBlk.close();
+
+    // Cooperative tab closes on versionchange -> v4 upgrade completes
+    await seedV3Database(dbVc, { journal: [{ key: "i::00000001", instance_id: "i", revision: 1, command_id: "c1" }] });
+    const coopV3 = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbVc, 3);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let coopClosed = false;
+    coopV3.onversionchange = () => {
+      coopClosed = true;
+      coopV3.close();
+    };
+    const storeVc = new IndexedDbBpmsStore({ dbName: dbVc, channelName: `ch_${dbVc}` });
+    const jVc = await storeVc.getJournal("i");
+    assert.equal(coopClosed, true);
+    assert.equal(jVc.length, 1);
+    await storeVc.close();
+
+    // 5. Future v5 DB -> VersionError mapped to db-version-too-new
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbFuture, DB_SCHEMA_VERSION + 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+      req.onsuccess = () => {
+        req.result.close();
+        resolve();
+      };
+      req.onerror = () => reject(req.error);
+    });
+    const storeFuture = new IndexedDbBpmsStore({ dbName: dbFuture, channelName: `ch_${dbFuture}` });
+    await assert.rejects(() => storeFuture.open(), (err) => err?.code === "db-version-too-new");
+    await storeFuture.close();
+  } finally {
+    await Promise.all([deleteDb(dbMig), deleteDb(dbBlocked), deleteDb(dbVc), deleteDb(dbFuture)]);
+  }
+});
+
+test("P2 MemoryBpmsStore IndexedJournalMap stays synchronized across direct set/overwrite/delete/clear and preserves duplicates", async () => {
+  const store = new MemoryBpmsStore();
+  assert.equal(store.journal instanceof Map, true);
+
+  store.journal.set("i1::00000001", { key: "i1::00000001", instance_id: "i1", revision: 1, command_id: "c1" });
+  store.journal.set("i1::00000002", { key: "i1::00000002", instance_id: "i1", revision: 2, command_id: "c1" });
+  store.journal.set("i2::00000001", { key: "i2::00000001", instance_id: "i2", revision: 1, command_id: "c1" });
+
+  assert.equal(store.journal.getByInstanceCommand("i1", "c1").length, 2);
+  assert.equal(store.journal.getByInstanceCommand("i2", "c1").length, 1);
+
+  // Overwrite key changing command_id -> old index bucket updated, new bucket populated
+  store.journal.set("i1::00000002", { key: "i1::00000002", instance_id: "i1", revision: 2, command_id: "c2" });
+  assert.equal(store.journal.getByInstanceCommand("i1", "c1").length, 1);
+  assert.equal(store.journal.getByInstanceCommand("i1", "c2").length, 1);
+
+  // Delete single key
+  assert.equal(store.journal.delete("i1::00000002"), true);
+  assert.equal(store.journal.getByInstanceCommand("i1", "c2").length, 0);
+  assert.equal((await store.getJournal("i1")).length, 1);
+
+  // Clear all
+  store.journal.clear();
+  assert.equal(store.journal.size, 0);
+  assert.equal(store.journal.getByInstance("i1").length, 0);
+  assert.equal(store.journal.getByInstanceCommand("i1", "c1").length, 0);
 });

@@ -32,6 +32,7 @@
     "test:moon": "moon test --target js",
     "build:core": "node scripts/build-core.mjs",
     "test:js": "node --test tests/*.test.mjs",
+    "bench:journal": "node scripts/bench-journal-lookup.mjs",
     "test:e2e": "node tests/browser.e2e.mjs",
     "test:e2e:durability": "node tests/durability-multitab.e2e.mjs",
     "test:e2e:crash": "node tests/crash-recovery.e2e.mjs",

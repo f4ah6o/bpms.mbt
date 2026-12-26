@@ -14,7 +14,7 @@ BPMN 2.0 の解析・描画・FEEL 評価を行う [`@f12o/bpmn`](https://www.np
 2. **JavaScript ランタイム (`js/`)**
    - `js/bpmn-parser.mjs` / `js/feel-adapter.mjs`: `@f12o/bpmn` による BPMN 2.0 XML パース、意味検証、SVG / 業務フロー描画、FEEL 式評価。
    - `js/runtime.mjs`: 定義のバージョン固定、楽観的ロックによる再試行、タイマー発火、SVG サニタイズ。
-   - `js/indexeddb-store.mjs` / `js/store-contract.mjs`: IndexedDB（DB 名 `bpms_mbt_v1`・物理バージョン `2`）による単一 `readwrite` トランザクション永続化、`BroadcastChannel` タブ間同期、安全なマイグレーションおよび非破壊バックアップ復元。
+   - `js/indexeddb-store.mjs` / `js/store-contract.mjs`: IndexedDB（DB 名 `bpms_mbt_v1`・物理バージョン `4`・`journal` 複合インデックス `by_instance_command`）による単一 `readwrite` トランザクション永続化、`BroadcastChannel` タブ間同期、安全なマイグレーションおよび非破壊バックアップ復元。新規コマンド時の不要な `journal` 読み取りを省略し、再送・バックアップ検証時の `(instance_id, command_id)` 照合をインデックス化しています。
 3. **ブラウザ UI (`site/`)**
    - Vite でビルドされる静的サイト。サーバ・外部 API・実メール送信を一切使わずブラウザ単体で完結します。
    - ワークフロー状態（予約申込・差戻し・上下巻並列確保・`PT10S` 模擬通知待機・貸出完了）とリアルタイム連動する 2.5D ピクセルアート図書館シミュレーション（HTML5 Canvas・外部アセット不要）を搭載しています。

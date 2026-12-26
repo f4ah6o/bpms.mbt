@@ -1,8 +1,9 @@
 /**
- * Browser IndexedDB durable adapter for bpms.mbt (schema v3).
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v4).
  *
- * Maintains `bpms_mbt_v1` at physical version 3 so v1/v2-pinned clients cannot
+ * Maintains `bpms_mbt_v1` at physical version 4 so v1/v2/v3-pinned clients cannot
  * overwrite migrated state, uses unambiguous JSON composite keys for receipts,
+ * indexes `journal` by non-unique composite `by_instance_command` (`["instance_id", "command_id"]`),
  * adds `meta` and `archivedLegacy` stores, and executes all state commits,
  * migrations, and safe backup restores inside single atomic readwrite
  * transactions with BroadcastChannel multi-tab sync.
@@ -15,6 +16,7 @@ import {
   DB_SCHEMA_VERSION,
   MIGRATION_META_KEY,
   MIGRATION_V3_META_KEY,
+  MIGRATION_V4_META_KEY,
   PRODUCTION_CHANNEL_NAME,
   detectPayloadHashVersion,
   makeReceiptKey,
@@ -124,6 +126,7 @@ export class IndexedDbBpmsStore {
         if (!db.objectStoreNames.contains("journal")) {
           const js = db.createObjectStore("journal", { keyPath: "key" });
           js.createIndex("by_instance", "instance_id", { unique: false });
+          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
         }
         if (!db.objectStoreNames.contains("meta")) {
           db.createObjectStore("meta", { keyPath: "key" });
@@ -136,7 +139,14 @@ export class IndexedDbBpmsStore {
         // Mark migration as pending inside schema upgrade so interrupted migrations retry safely
         const upgradeTx = req.transaction;
         if (upgradeTx) {
+          const oldVer = ev.oldVersion ?? 0;
           const metaStore = upgradeTx.objectStore("meta");
+          const journalStore = upgradeTx.objectStore("journal");
+          if (!journalStore.indexNames.contains("by_instance_command")) {
+            journalStore.createIndex("by_instance_command", ["instance_id", "command_id"], {
+              unique: false,
+            });
+          }
           const getReq = metaStore.get(MIGRATION_META_KEY);
           getReq.onsuccess = () => {
             if (!getReq.result) {
@@ -144,15 +154,15 @@ export class IndexedDbBpmsStore {
                 key: MIGRATION_META_KEY,
                 status: "pending",
                 schemaVersion: DB_SCHEMA_VERSION,
-                fromVersion: ev.oldVersion ?? 0,
+                fromVersion: oldVer,
                 initialDeployDone: false,
                 updatedAtMs: Date.now(),
               });
             }
           };
 
-          // v1/v2 -> v3: atomically re-key legacy receipts from record's own (instanceId, commandId)
-          if ((ev.oldVersion ?? 0) > 0 && (ev.oldVersion ?? 0) < 3) {
+          // v1/v2 -> v3+: atomically re-key legacy receipts from record's own (instanceId, commandId)
+          if (oldVer > 0 && oldVer < 3) {
             const receiptStore = upgradeTx.objectStore("receipts");
             const allReceiptsReq = receiptStore.getAll();
             allReceiptsReq.onerror = () => {
@@ -187,9 +197,17 @@ export class IndexedDbBpmsStore {
                 key: MIGRATION_V3_META_KEY,
                 status: "completed",
                 schemaVersion: DB_SCHEMA_VERSION,
-                fromVersion: ev.oldVersion ?? 0,
+                fromVersion: oldVer,
                 migratedCount: plan.migratedCount,
                 unchangedCount: plan.unchangedCount,
+                updatedAtMs: Date.now(),
+              });
+              metaStore.put({
+                key: MIGRATION_V4_META_KEY,
+                status: "completed",
+                schemaVersion: DB_SCHEMA_VERSION,
+                fromVersion: oldVer,
+                indexName: "by_instance_command",
                 updatedAtMs: Date.now(),
               });
               if (typeof this.onBeforeUpgradeCommit === "function") {
@@ -201,7 +219,7 @@ export class IndexedDbBpmsStore {
                 }
               }
             };
-          } else if ((ev.oldVersion ?? 0) === 0) {
+          } else if (oldVer === 0) {
             metaStore.put({
               key: MIGRATION_V3_META_KEY,
               status: "completed",
@@ -211,6 +229,35 @@ export class IndexedDbBpmsStore {
               unchangedCount: 0,
               updatedAtMs: Date.now(),
             });
+            metaStore.put({
+              key: MIGRATION_V4_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: 0,
+              indexName: "by_instance_command",
+              updatedAtMs: Date.now(),
+            });
+          } else if (oldVer < 4) {
+            metaStore.put({
+              key: MIGRATION_V4_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: oldVer,
+              indexName: "by_instance_command",
+              updatedAtMs: Date.now(),
+            });
+            if (typeof this.onBeforeUpgradeCommit === "function") {
+              try {
+                this.onBeforeUpgradeCommit(upgradeTx, {
+                  fromVersion: oldVer,
+                  toVersion: DB_SCHEMA_VERSION,
+                  indexName: "by_instance_command",
+                });
+              } catch (hookErr) {
+                upgradeAbortError = hookErr;
+                upgradeTx.abort();
+              }
+            }
           }
         }
       };
@@ -673,19 +720,29 @@ export class IndexedDbBpmsStore {
       typeof commandId !== "string" ||
       commandId.length === 0
     ) {
-      return { receipt: null, instance: null, journal: [] };
+      return { receipt: null, instance: null, journal: [], journalLookupStatus: "ok" };
     }
     const db = await this.open();
     const tx = db.transaction(["receipts", "instances", "journal"], "readonly");
     const done = txDone(tx);
-    const [rawReceipt, inst, journal] = await Promise.all([
-      reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId))),
+    const rawReceipt = await reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId)));
+    const matchedReceipt = matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null;
+    if (!matchedReceipt) {
+      // Zero journal reads on the normal new-command path inside the same readonly transaction.
+      await done;
+      return { receipt: null, instance: null, journal: [], journalLookupStatus: "ok" };
+    }
+    const journalStore = tx.objectStore("journal");
+    const journalReq = journalStore.indexNames.contains("by_instance_command")
+      ? journalStore.index("by_instance_command").getAll([instanceId, commandId])
+      : journalStore.index("by_instance").getAll(instanceId);
+    const [inst, journal] = await Promise.all([
       reqPromise(tx.objectStore("instances").get(instanceId)),
-      reqPromise(tx.objectStore("journal").index("by_instance").getAll(instanceId)),
+      reqPromise(journalReq),
     ]);
     await done;
     return {
-      receipt: matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null,
+      receipt: matchedReceipt,
       instance: inst ?? null,
       journal,
       journalLookupStatus: Array.isArray(journal) ? "ok" : "failed",
@@ -769,9 +826,12 @@ export class IndexedDbBpmsStore {
         };
       }
       done.catch(() => {});
+      const journalReq = journalStore.indexNames.contains("by_instance_command")
+        ? journalStore.index("by_instance_command").getAll([instanceId, commandId])
+        : journalStore.index("by_instance").getAll(instanceId);
       const [currentForReplay, instJournal] = await Promise.all([
         reqPromise(instStore.get(instanceId)),
-        reqPromise(journalStore.index("by_instance").getAll(instanceId)),
+        reqPromise(journalReq),
       ]);
       await done;
       if (!currentForReplay) {
