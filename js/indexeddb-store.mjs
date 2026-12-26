@@ -977,13 +977,13 @@ export class IndexedDbBpmsStore {
     const oldWorkKeys = await reqPromise(workStore.index("by_instance").getAllKeys(instanceId));
     for (const k of oldWorkKeys) workStore.delete(k);
     for (const item of nextInstance.work_items) {
-      workStore.put({ ...item, key: `${instanceId}::${item.activation_id}` });
+      workStore.put({ ...item, instance_id: instanceId, key: `${instanceId}::${item.activation_id}` });
     }
 
     const oldTimerKeys = await reqPromise(timerStore.index("by_instance").getAllKeys(instanceId));
     for (const k of oldTimerKeys) timerStore.delete(k);
     for (const tmr of nextInstance.timers) {
-      timerStore.put({ ...tmr, key: `${instanceId}::${tmr.timer_id}` });
+      timerStore.put({ ...tmr, instance_id: instanceId, key: `${instanceId}::${tmr.timer_id}` });
     }
 
     if (journalEntry) {

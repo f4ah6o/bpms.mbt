@@ -342,6 +342,17 @@ test("R10: listPendingTimers contract edge cases (Infinity, 0, negative, boundar
     assert.equal((await store.listPendingTimers(1999)).length, 5);
     assert.equal((await store.listPendingTimers(2000)).length, 6);
     assert.deepEqual(await store.listPendingTimers(Number.NaN), []);
+    // Cross-store parity on non-number nowMs and -0 vs +0
+    assert.deepEqual(await store.listPendingTimers(null), []);
+    assert.deepEqual(await store.listPendingTimers("2000"), []);
+    assert.deepEqual(await store.listPendingTimers(false), []);
+    assert.deepEqual((await store.listPendingTimers(-0)).map((t) => t.key), ["inst-neg::t-neg", "inst-zero::t-zero"]);
+    if (store instanceof MemoryBpmsStore) {
+      // Symbol due_at_ms must not throw TypeError in #indexDue
+      store.timers.set("sym::t-sym", { key: "sym::t-sym", instance_id: "sym", timer_id: "t-sym", status: "pending", due_at_ms: Symbol("x") });
+      assert.equal((await store.listPendingTimers(Infinity)).some((t) => t.key === "sym::t-sym"), false);
+      store.timers.delete("sym::t-sym");
+    }
 
     // Clock rollback & non-destructive read
     assert.equal((await store.listPendingTimers(2000)).length, 6);

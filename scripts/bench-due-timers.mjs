@@ -386,7 +386,57 @@ async function runWorker(repoDir, label) {
     }
   }
 
-  // 4. importBackup restore with pending timers (Memory, 100 instances with timers)
+  // 4. IndexedDB (fake-indexeddb) mutation costs at N=1000: register, reschedule, cancel
+  {
+    const dbName = `r10_mut_${label}_${Date.now()}`;
+    const idb = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+    try {
+      const seed = [];
+      for (let i = 0; i < 1000; i++) seed.push(makeTimer(i, nowMs + 50_000 + i));
+      await seedIdbTimersDirect(idb, seed);
+      const db = await idb.open();
+      const putOne = (row) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(["timers"], "readwrite");
+          tx.objectStore("timers").put(row);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      const delOne = (key) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(["timers"], "readwrite");
+          tx.objectStore("timers").delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      const regSamples = [];
+      const reschedSamples = [];
+      const cancelSamples = [];
+      for (let k = 0; k < 15; k++) {
+        const t = makeTimer(2000 + k, nowMs + 10_000 + k);
+        const t0 = performance.now();
+        await putOne(t);
+        const t1 = performance.now();
+        await putOne({ ...t, due_at_ms: nowMs + 5_000 + k });
+        const t2 = performance.now();
+        await delOne(t.key);
+        const t3 = performance.now();
+        if (k >= 3) {
+          regSamples.push(t1 - t0);
+          reschedSamples.push(t2 - t1);
+          cancelSamples.push(t3 - t2);
+        }
+      }
+      rows.push({ key: "indexeddb-fake|register|N=1000", store: "indexeddb-fake", op: "register", size: 1000, dueCount: 0, samples: regSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+      rows.push({ key: "indexeddb-fake|reschedule|N=1000", store: "indexeddb-fake", op: "reschedule", size: 1000, dueCount: 0, samples: reschedSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+      rows.push({ key: "indexeddb-fake|cancel|N=1000", store: "indexeddb-fake", op: "cancel", size: 1000, dueCount: 0, samples: cancelSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+    } finally {
+      await idb.close();
+      await deleteDb(dbName);
+    }
+  }
+
+  // 5. importBackup restore with pending timers (Memory keep-existing & overwrite, plus IndexedDB)
   {
     const src = new MemoryBpmsStore();
     const rt = new BpmsRuntime({ store: src, clock: () => nowMs });
@@ -401,15 +451,38 @@ async function runWorker(repoDir, label) {
       await src.commitPlan({ instanceId: id, commandId: `addt-${i}`, expectedRevision: inst.revision, payloadHash: `h-${i}`, nextInstance: next, response: { instance: next, transitions: [] } });
     }
     const backup = await src.exportBackup();
-    const samples = [];
+    const keepSamples = [];
+    const overwriteSamples = [];
     for (let k = 0; k < 12; k++) {
       const dst = new MemoryBpmsStore();
       const t0 = performance.now();
       await dst.importBackup(backup);
-      const dt = performance.now() - t0;
-      if (k >= 2) samples.push(dt);
+      const t1 = performance.now();
+      await dst.importBackup(backup, { conflictPolicy: "overwrite" });
+      const t2 = performance.now();
+      if (k >= 2) {
+        keepSamples.push(t1 - t0);
+        overwriteSamples.push(t2 - t1);
+      }
     }
-    rows.push({ key: "memory|importBackup|N=20timers", store: "memory", op: "importBackup", size: 20, dueCount: 0, samples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+    rows.push({ key: "memory|importBackup|keep-existing|N=20timers", store: "memory", op: "importBackup", size: 20, dueCount: 0, samples: keepSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+    rows.push({ key: "memory|importBackup|overwrite|N=20timers", store: "memory", op: "importBackup", size: 20, dueCount: 0, samples: overwriteSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
+
+    const idbImpSamples = [];
+    for (let k = 0; k < 5; k++) {
+      const dbName = `r10_imp_${label}_${k}_${Date.now()}`;
+      const dstIdb = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+      try {
+        const t0 = performance.now();
+        await dstIdb.importBackup(backup);
+        const dt = performance.now() - t0;
+        if (k >= 1) idbImpSamples.push(dt);
+      } finally {
+        await dstIdb.close();
+        await deleteDb(dbName);
+      }
+    }
+    rows.push({ key: "indexeddb-fake|importBackup|keep-existing|N=20timers", store: "indexeddb-fake", op: "importBackup", size: 20, dueCount: 0, samples: idbImpSamples, visitsPerOp: 0, rowsFetchedPerOp: 0, storeGetAllPerOp: 0 });
   }
 
   console.log(`R10_WORKER_JSON=${JSON.stringify({ label, gcExposed: typeof globalThis.gc === "function", memoryDelta, rows })}`);

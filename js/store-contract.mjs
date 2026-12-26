@@ -2683,7 +2683,6 @@ export function compareDueTimers(a, b) {
 class IndexedTimerMap extends IndexedInstanceChildMap {
   #heap = [];
   #heapPos = new Map();
-  #coerciblePending = new Set();
 
   constructor(entries = undefined) {
     // Call super() with no args so subclass private fields initialize before set() runs.
@@ -2713,7 +2712,6 @@ class IndexedTimerMap extends IndexedInstanceChildMap {
   clear() {
     this.#heap.length = 0;
     this.#heapPos.clear();
-    this.#coerciblePending.clear();
     super.clear();
   }
 
@@ -2728,11 +2726,11 @@ class IndexedTimerMap extends IndexedInstanceChildMap {
   }
 
   getPendingIndexedCount() {
-    return this.#heap.length + this.#coerciblePending.size;
+    return this.#heap.length;
   }
 
   getDueRows(nowMs = Infinity) {
-    if (typeof nowMs === "number" && Number.isNaN(nowMs)) return [];
+    if (typeof nowMs !== "number" || Number.isNaN(nowMs)) return [];
     const results = [];
     const heap = this.#heap;
     if (heap.length > 0 && heap[0].dueAtMs <= nowMs) {
@@ -2742,7 +2740,13 @@ class IndexedTimerMap extends IndexedInstanceChildMap {
         const node = heap[i];
         if (node.dueAtMs > nowMs) continue;
         const row = super.get(node.key);
-        if (isPlainObject(row) && row.status === "pending" && row.due_at_ms <= nowMs) {
+        if (
+          isPlainObject(row) &&
+          row.status === "pending" &&
+          typeof row.due_at_ms === "number" &&
+          !Number.isNaN(row.due_at_ms) &&
+          row.due_at_ms <= nowMs
+        ) {
           results.push(row);
         }
         const left = (i << 1) + 1;
@@ -2755,35 +2759,22 @@ class IndexedTimerMap extends IndexedInstanceChildMap {
         }
       }
     }
-    if (this.#coerciblePending.size > 0) {
-      for (const key of this.#coerciblePending) {
-        const row = super.get(key);
-        if (isPlainObject(row) && row.status === "pending" && row.due_at_ms <= nowMs) {
-          results.push(row);
-        }
-      }
-    }
     return results;
   }
 
   #indexDue(key, row) {
+    // Why numeric-only: matches IndexedDB by_status_due numeric range semantics and
+    // avoids TypeError on Symbol due_at_ms or linear scans of coercible non-numbers.
     if (!isPlainObject(row) || row.status !== "pending") return;
     const due = row.due_at_ms;
-    if (typeof due === "number") {
-      if (Number.isNaN(due)) return;
-      const idx = this.#heap.length;
-      this.#heap.push({ key, dueAtMs: due });
-      this.#heapPos.set(key, idx);
-      this.#siftUp(idx);
-      return;
-    }
-    if (due !== undefined && !Number.isNaN(Number(due))) {
-      this.#coerciblePending.add(key);
-    }
+    if (typeof due !== "number" || Number.isNaN(due)) return;
+    const idx = this.#heap.length;
+    this.#heap.push({ key, dueAtMs: due });
+    this.#heapPos.set(key, idx);
+    this.#siftUp(idx);
   }
 
   #unindexDue(key) {
-    if (this.#coerciblePending.delete(key)) return;
     const idx = this.#heapPos.get(key);
     if (idx === undefined) return;
     this.#heapPos.delete(key);
