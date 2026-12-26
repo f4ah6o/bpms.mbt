@@ -406,4 +406,26 @@ test("P2 MemoryBpmsStore IndexedJournalMap stays synchronized across direct set/
   assert.equal(store.journal.size, 0);
   assert.equal(store.journal.getByInstance("i1").length, 0);
   assert.equal(store.journal.getByInstanceCommand("i1", "c1").length, 0);
+
+  // Constructor with initial entries must not fail on private field initialization
+  const seeded = new store.journal.constructor([
+    ["i3::00000001", { key: "i3::00000001", instance_id: "i3", revision: 1, command_id: "c3" }],
+  ]);
+  assert.equal(seeded.getByInstanceCommand("i3", "c3").length, 1);
+
+  // In-place mutation of entry fields followed by delete() must not leave phantom index buckets
+  const mutableEntry = { key: "i4::00000001", instance_id: "i4", revision: 1, command_id: "c4" };
+  store.journal.set("i4::00000001", mutableEntry);
+  mutableEntry.command_id = "c4-mutated";
+  mutableEntry.instance_id = "i4-mutated";
+  assert.equal(store.journal.delete("i4::00000001"), true);
+  assert.equal(store.journal.getByInstance("i4").length, 0);
+  assert.equal(store.journal.getByInstanceCommand("i4", "c4").length, 0);
+
+  // getJournal total-order sort with non-numeric revision
+  store.journal.set("i5::00000002", { key: "i5::00000002", instance_id: "i5", revision: 2, command_id: "c2" });
+  store.journal.set("i5::bad", { key: "i5::bad", instance_id: "i5", revision: "bad", command_id: "cbad" });
+  store.journal.set("i5::00000001", { key: "i5::00000001", instance_id: "i5", revision: 1, command_id: "c1" });
+  const sorted = await store.getJournal("i5");
+  assert.deepEqual(sorted.map((j) => j.key), ["i5::00000001", "i5::00000002", "i5::bad"]);
 });

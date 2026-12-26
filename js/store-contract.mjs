@@ -2407,10 +2407,21 @@ class IndexedJournalMap extends Map {
   #byInstanceCommand = new Map();
   #malformedRows = new Map();
   #byCommandMissingInst = new Map();
+  #indexedCoords = new Map();
+
+  constructor(entries = undefined) {
+    // Call super() with no args so private fields initialize before set() runs.
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) {
+        this.set(k, v);
+      }
+    }
+  }
 
   set(key, value) {
     if (super.has(key)) {
-      this.#unindex(key, super.get(key));
+      this.#unindex(key);
     }
     super.set(key, value);
     this.#index(key, value);
@@ -2419,7 +2430,7 @@ class IndexedJournalMap extends Map {
 
   delete(key) {
     if (!super.has(key)) return false;
-    this.#unindex(key, super.get(key));
+    this.#unindex(key);
     return super.delete(key);
   }
 
@@ -2428,6 +2439,7 @@ class IndexedJournalMap extends Map {
     this.#byInstanceCommand.clear();
     this.#malformedRows.clear();
     this.#byCommandMissingInst.clear();
+    this.#indexedCoords.clear();
     super.clear();
   }
 
@@ -2452,6 +2464,7 @@ class IndexedJournalMap extends Map {
   #index(key, entry) {
     if (!isPlainObject(entry)) {
       this.#malformedRows.set(key, entry);
+      this.#indexedCoords.set(key, { malformed: true, instId: null, cmdId: null });
       return;
     }
     const instId = entry.instance_id;
@@ -2488,19 +2501,27 @@ class IndexedJournalMap extends Map {
       }
       bucket.set(key, entry);
     }
+
+    this.#indexedCoords.set(key, {
+      malformed: false,
+      instId: hasInst ? instId : null,
+      cmdId: hasCmd ? cmdId : null,
+    });
   }
 
-  #unindex(key, entry) {
-    if (!isPlainObject(entry)) {
+  #unindex(key) {
+    // Use recorded coordinates rather than live entry fields so in-place mutations cannot leak phantom index entries.
+    const coords = this.#indexedCoords.get(key);
+    this.#indexedCoords.delete(key);
+    if (!coords) return;
+
+    if (coords.malformed) {
       this.#malformedRows.delete(key);
       return;
     }
-    const instId = entry.instance_id;
-    const cmdId = entry.command_id;
-    const hasInst = typeof instId === "string" && instId.length > 0;
-    const hasCmd = typeof cmdId === "string" && cmdId.length > 0;
 
-    if (hasInst) {
+    const { instId, cmdId } = coords;
+    if (instId !== null) {
       const instMap = this.#byInstance.get(instId);
       if (instMap) {
         instMap.delete(key);
@@ -2508,7 +2529,7 @@ class IndexedJournalMap extends Map {
       }
     }
 
-    if (hasInst && hasCmd) {
+    if (instId !== null && cmdId !== null) {
       const byCmd = this.#byInstanceCommand.get(instId);
       if (byCmd) {
         const bucket = byCmd.get(cmdId);
@@ -2518,7 +2539,7 @@ class IndexedJournalMap extends Map {
         }
         if (byCmd.size === 0) this.#byInstanceCommand.delete(instId);
       }
-    } else if (!hasInst && hasCmd) {
+    } else if (instId === null && cmdId !== null) {
       const bucket = this.#byCommandMissingInst.get(cmdId);
       if (bucket) {
         bucket.delete(key);
@@ -2752,7 +2773,11 @@ export class MemoryBpmsStore {
     return this.journal
       .getByInstance(instanceId)
       .map((j) => structuredClone(j))
-      .sort((a, b) => a.revision - b.revision);
+      .sort((a, b) => {
+        const ra = typeof a?.revision === "number" && Number.isFinite(a.revision) ? a.revision : Number.POSITIVE_INFINITY;
+        const rb = typeof b?.revision === "number" && Number.isFinite(b.revision) ? b.revision : Number.POSITIVE_INFINITY;
+        return ra < rb ? -1 : ra > rb ? 1 : 0;
+      });
   }
 
   async getMeta(key) {
