@@ -1,8 +1,9 @@
 /**
- * Browser IndexedDB durable adapter for bpms.mbt (schema v3).
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v4).
  *
- * Maintains `bpms_mbt_v1` at physical version 3 so v1/v2-pinned clients cannot
+ * Maintains `bpms_mbt_v1` at physical version 4 so v1/v2/v3-pinned clients cannot
  * overwrite migrated state, uses unambiguous JSON composite keys for receipts,
+ * indexes `journal` by non-unique composite `by_instance_command` (`["instance_id", "command_id"]`),
  * adds `meta` and `archivedLegacy` stores, and executes all state commits,
  * migrations, and safe backup restores inside single atomic readwrite
  * transactions with BroadcastChannel multi-tab sync.
@@ -15,6 +16,7 @@ import {
   DB_SCHEMA_VERSION,
   MIGRATION_META_KEY,
   MIGRATION_V3_META_KEY,
+  MIGRATION_V4_META_KEY,
   PRODUCTION_CHANNEL_NAME,
   detectPayloadHashVersion,
   makeReceiptKey,
@@ -124,6 +126,7 @@ export class IndexedDbBpmsStore {
         if (!db.objectStoreNames.contains("journal")) {
           const js = db.createObjectStore("journal", { keyPath: "key" });
           js.createIndex("by_instance", "instance_id", { unique: false });
+          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
         }
         if (!db.objectStoreNames.contains("meta")) {
           db.createObjectStore("meta", { keyPath: "key" });
@@ -136,7 +139,14 @@ export class IndexedDbBpmsStore {
         // Mark migration as pending inside schema upgrade so interrupted migrations retry safely
         const upgradeTx = req.transaction;
         if (upgradeTx) {
+          const oldVer = ev.oldVersion ?? 0;
           const metaStore = upgradeTx.objectStore("meta");
+          const journalStore = upgradeTx.objectStore("journal");
+          if (!journalStore.indexNames.contains("by_instance_command")) {
+            journalStore.createIndex("by_instance_command", ["instance_id", "command_id"], {
+              unique: false,
+            });
+          }
           const getReq = metaStore.get(MIGRATION_META_KEY);
           getReq.onsuccess = () => {
             if (!getReq.result) {
@@ -144,15 +154,15 @@ export class IndexedDbBpmsStore {
                 key: MIGRATION_META_KEY,
                 status: "pending",
                 schemaVersion: DB_SCHEMA_VERSION,
-                fromVersion: ev.oldVersion ?? 0,
+                fromVersion: oldVer,
                 initialDeployDone: false,
                 updatedAtMs: Date.now(),
               });
             }
           };
 
-          // v1/v2 -> v3: atomically re-key legacy receipts from record's own (instanceId, commandId)
-          if ((ev.oldVersion ?? 0) > 0 && (ev.oldVersion ?? 0) < 3) {
+          // v1/v2 -> v3+: atomically re-key legacy receipts from record's own (instanceId, commandId)
+          if (oldVer > 0 && oldVer < 3) {
             const receiptStore = upgradeTx.objectStore("receipts");
             const allReceiptsReq = receiptStore.getAll();
             allReceiptsReq.onerror = () => {
@@ -187,9 +197,17 @@ export class IndexedDbBpmsStore {
                 key: MIGRATION_V3_META_KEY,
                 status: "completed",
                 schemaVersion: DB_SCHEMA_VERSION,
-                fromVersion: ev.oldVersion ?? 0,
+                fromVersion: oldVer,
                 migratedCount: plan.migratedCount,
                 unchangedCount: plan.unchangedCount,
+                updatedAtMs: Date.now(),
+              });
+              metaStore.put({
+                key: MIGRATION_V4_META_KEY,
+                status: "completed",
+                schemaVersion: DB_SCHEMA_VERSION,
+                fromVersion: oldVer,
+                indexName: "by_instance_command",
                 updatedAtMs: Date.now(),
               });
               if (typeof this.onBeforeUpgradeCommit === "function") {
@@ -201,7 +219,7 @@ export class IndexedDbBpmsStore {
                 }
               }
             };
-          } else if ((ev.oldVersion ?? 0) === 0) {
+          } else if (oldVer === 0) {
             metaStore.put({
               key: MIGRATION_V3_META_KEY,
               status: "completed",
@@ -211,6 +229,35 @@ export class IndexedDbBpmsStore {
               unchangedCount: 0,
               updatedAtMs: Date.now(),
             });
+            metaStore.put({
+              key: MIGRATION_V4_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: 0,
+              indexName: "by_instance_command",
+              updatedAtMs: Date.now(),
+            });
+          } else if (oldVer < 4) {
+            metaStore.put({
+              key: MIGRATION_V4_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: oldVer,
+              indexName: "by_instance_command",
+              updatedAtMs: Date.now(),
+            });
+            if (typeof this.onBeforeUpgradeCommit === "function") {
+              try {
+                this.onBeforeUpgradeCommit(upgradeTx, {
+                  fromVersion: oldVer,
+                  toVersion: DB_SCHEMA_VERSION,
+                  indexName: "by_instance_command",
+                });
+              } catch (hookErr) {
+                upgradeAbortError = hookErr;
+                upgradeTx.abort();
+              }
+            }
           }
         }
       };
@@ -673,23 +720,62 @@ export class IndexedDbBpmsStore {
       typeof commandId !== "string" ||
       commandId.length === 0
     ) {
-      return { receipt: null, instance: null, journal: [] };
+      return { receipt: null, instance: null, journal: [], journalLookupStatus: "ok" };
     }
     const db = await this.open();
     const tx = db.transaction(["receipts", "instances", "journal"], "readonly");
     const done = txDone(tx);
-    const [rawReceipt, inst, journal] = await Promise.all([
-      reqPromise(tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId))),
-      reqPromise(tx.objectStore("instances").get(instanceId)),
-      reqPromise(tx.objectStore("journal").index("by_instance").getAll(instanceId)),
-    ]);
+    done.catch(() => {});
+    const resultPromise = new Promise((resolve, reject) => {
+      const receiptReq = tx.objectStore("receipts").get(makeReceiptKey(instanceId, commandId));
+      receiptReq.onerror = () => reject(receiptReq.error ?? new Error("IndexedDB receipt lookup failed"));
+      receiptReq.onsuccess = () => {
+        const rawReceipt = receiptReq.result;
+        const matchedReceipt = matchesReceiptIdentity(rawReceipt, instanceId, commandId)
+          ? rawReceipt
+          : null;
+        if (!matchedReceipt) {
+          // Zero journal reads on the normal new-command path inside the same readonly transaction.
+          resolve({ receipt: null, instance: null, journal: [], journalLookupStatus: "ok" });
+          return;
+        }
+        // Issue follow-up reads synchronously inside onsuccess so strict IDB engines never auto-commit the tx.
+        const instReq = tx.objectStore("instances").get(instanceId);
+        const journalStore = tx.objectStore("journal");
+        const journalReq = journalStore.indexNames.contains("by_instance_command")
+          ? journalStore.index("by_instance_command").getAll([instanceId, commandId])
+          : journalStore.index("by_instance").getAll(instanceId);
+        let instDone = false;
+        let journalDone = false;
+        let instVal = null;
+        let journalVal = null;
+        const maybeResolve = () => {
+          if (instDone && journalDone) {
+            resolve({
+              receipt: matchedReceipt,
+              instance: instVal ?? null,
+              journal: journalVal,
+              journalLookupStatus: Array.isArray(journalVal) ? "ok" : "failed",
+            });
+          }
+        };
+        instReq.onerror = () => reject(instReq.error ?? new Error("IndexedDB instance lookup failed"));
+        journalReq.onerror = () => reject(journalReq.error ?? new Error("IndexedDB journal lookup failed"));
+        instReq.onsuccess = () => {
+          instVal = instReq.result;
+          instDone = true;
+          maybeResolve();
+        };
+        journalReq.onsuccess = () => {
+          journalVal = journalReq.result;
+          journalDone = true;
+          maybeResolve();
+        };
+      };
+    });
+    const result = await resultPromise;
     await done;
-    return {
-      receipt: matchesReceiptIdentity(rawReceipt, instanceId, commandId) ? rawReceipt : null,
-      instance: inst ?? null,
-      journal,
-      journalLookupStatus: Array.isArray(journal) ? "ok" : "failed",
-    };
+    return result;
   }
 
   async getReceiptWithInstance(instanceId, commandId) {
@@ -720,7 +806,11 @@ export class IndexedDbBpmsStore {
     const tx = db.transaction(["journal"], "readonly");
     const idx = tx.objectStore("journal").index("by_instance");
     const all = await reqPromise(idx.getAll(instanceId));
-    return all.sort((a, b) => a.revision - b.revision);
+    return all.sort((a, b) => {
+      const ra = typeof a?.revision === "number" && Number.isFinite(a.revision) ? a.revision : Number.POSITIVE_INFINITY;
+      const rb = typeof b?.revision === "number" && Number.isFinite(b.revision) ? b.revision : Number.POSITIVE_INFINITY;
+      return ra < rb ? -1 : ra > rb ? 1 : 0;
+    });
   }
 
   async commitPlan({
@@ -754,25 +844,67 @@ export class IndexedDbBpmsStore {
     const timerStore = tx.objectStore("timers");
     const receiptStore = tx.objectStore("receipts");
     const journalStore = tx.objectStore("journal");
+    done.catch(() => {});
 
-    const rawExistingReceipt = await reqPromise(receiptStore.get(receiptKey));
-    const existingReceipt = matchesReceiptIdentity(rawExistingReceipt, instanceId, commandId)
-      ? rawExistingReceipt
-      : null;
-    if (existingReceipt) {
-      if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
-        await done;
-        return {
-          ok: false,
-          error_code: "command-id-conflict",
-          error_message: `Command ID ${commandId} reused with different payload`,
-        };
-      }
-      done.catch(() => {});
-      const [currentForReplay, instJournal] = await Promise.all([
-        reqPromise(instStore.get(instanceId)),
-        reqPromise(journalStore.index("by_instance").getAll(instanceId)),
-      ]);
+    const lookup = await new Promise((resolve, reject) => {
+      const receiptReq = receiptStore.get(receiptKey);
+      receiptReq.onerror = () => reject(receiptReq.error ?? new Error("IndexedDB receipt lookup failed"));
+      receiptReq.onsuccess = () => {
+        const rawExistingReceipt = receiptReq.result;
+        const existingReceipt = matchesReceiptIdentity(rawExistingReceipt, instanceId, commandId)
+          ? rawExistingReceipt
+          : null;
+        if (existingReceipt) {
+          if (!matchesReceiptPayloadHash(existingReceipt.payloadHash, payloadHash, legacyPayloadHash)) {
+            resolve({ kind: "command-id-conflict" });
+            return;
+          }
+          // Chain replay reads synchronously inside onsuccess so strict IDB engines never auto-commit the tx.
+          const instReq = instStore.get(instanceId);
+          const journalReq = journalStore.indexNames.contains("by_instance_command")
+            ? journalStore.index("by_instance_command").getAll([instanceId, commandId])
+            : journalStore.index("by_instance").getAll(instanceId);
+          let instDone = false;
+          let journalDone = false;
+          let currentForReplay = null;
+          let instJournal = null;
+          const maybeResolve = () => {
+            if (instDone && journalDone) {
+              resolve({ kind: "replay", existingReceipt, currentForReplay, instJournal });
+            }
+          };
+          instReq.onerror = () => reject(instReq.error ?? new Error("IndexedDB instance lookup failed"));
+          journalReq.onerror = () => reject(journalReq.error ?? new Error("IndexedDB journal lookup failed"));
+          instReq.onsuccess = () => {
+            currentForReplay = instReq.result;
+            instDone = true;
+            maybeResolve();
+          };
+          journalReq.onsuccess = () => {
+            instJournal = journalReq.result;
+            journalDone = true;
+            maybeResolve();
+          };
+          return;
+        }
+        // Normal new-command path: read current instance synchronously without touching journal.
+        const instReq = instStore.get(instanceId);
+        instReq.onerror = () => reject(instReq.error ?? new Error("IndexedDB instance lookup failed"));
+        instReq.onsuccess = () => resolve({ kind: "commit", current: instReq.result });
+      };
+    });
+
+    if (lookup.kind === "command-id-conflict") {
+      await done;
+      return {
+        ok: false,
+        error_code: "command-id-conflict",
+        error_message: `Command ID ${commandId} reused with different payload`,
+      };
+    }
+
+    if (lookup.kind === "replay") {
+      const { existingReceipt, currentForReplay, instJournal } = lookup;
       await done;
       if (!currentForReplay) {
         return {
@@ -812,7 +944,7 @@ export class IndexedDbBpmsStore {
       return { ok: true, replayed: true, response: structuredClone(existingReceipt.response) };
     }
 
-    const current = await reqPromise(instStore.get(instanceId));
+    const current = lookup.current;
     const actualRev = current ? current.revision : 0;
     if (actualRev !== expectedRevision) {
       tx.abort();

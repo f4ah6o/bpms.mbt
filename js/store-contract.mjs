@@ -5,7 +5,7 @@
 import { SUPPORTED_IR_VERSION, adaptCanonicalProcessIr, inspectBpmnXml } from "./bpmn-parser.mjs";
 
 export const PRODUCTION_DB_NAME = "bpms_mbt_v1";
-export const DB_SCHEMA_VERSION = 3;
+export const DB_SCHEMA_VERSION = 4;
 export const PRODUCTION_CHANNEL_NAME = "bpms-mbt-sync";
 
 export const SELFTEST_DB_NAME = "bpms_mbt_selftest_v2";
@@ -16,6 +16,7 @@ export const LEGACY_ARCHIVE_FORMAT = "bpms.mbt/legacy-archive@1";
 
 export const MIGRATION_META_KEY = "migration_v2";
 export const MIGRATION_V3_META_KEY = "migration_v3_receipt_keys";
+export const MIGRATION_V4_META_KEY = "migration_v4_journal_index";
 export const DEFINITION_VERSION_SEQ_PREFIX = "def_version_seq::";
 export const QUARANTINE_REASON = "previous-sample-fingerprint-match";
 
@@ -1622,7 +1623,7 @@ export function validateDefinitionIrAgainstXml(def, actualDigest) {
 export async function inspectBackupBundle(
   rawBundle,
   currentSnapshot,
-  { currentArchivedKeys = new Set(), testLegacyDigests = undefined, conflictPolicy = "keep-existing", alreadyCloned = false } = {},
+  { currentArchivedKeys = new Set(), testLegacyDigests = undefined, conflictPolicy = "keep-existing", alreadyCloned = false, __metrics = null } = {},
 ) {
   const errors = [];
   const warnings = [];
@@ -1967,23 +1968,45 @@ export async function inspectBackupBundle(
 
   // Enforce saved receipt response consistency against each active receipt's parent instance
   // and uniquely matching active journal entry before conflict resolution or any store write.
+  // Build a 2-level Map<instanceId, Map<commandId, Array<entry>>> in a single O(J) pass
+  // (no delimiter concatenation, no overwriting duplicates) so validation stays O(R + J).
   const activeInstanceById = new Map();
   for (const inst of classification.activeRecords.instances) {
     const instId = getRecordPrimaryKey("instances", inst);
     if (instId) activeInstanceById.set(instId, inst);
   }
-  const activeJournalByInstId = new Map();
+  const activeJournalByInstCmd = new Map();
   for (const entry of classification.activeRecords.journal) {
-    if (typeof entry?.instance_id === "string" && entry.instance_id.length > 0) {
-      const list = activeJournalByInstId.get(entry.instance_id) ?? [];
-      list.push(entry);
-      activeJournalByInstId.set(entry.instance_id, list);
+    if (
+      typeof entry?.instance_id === "string" &&
+      entry.instance_id.length > 0 &&
+      typeof entry?.command_id === "string" &&
+      entry.command_id.length > 0
+    ) {
+      let byCmd = activeJournalByInstCmd.get(entry.instance_id);
+      if (!byCmd) {
+        byCmd = new Map();
+        activeJournalByInstCmd.set(entry.instance_id, byCmd);
+      }
+      let bucket = byCmd.get(entry.command_id);
+      if (!bucket) {
+        bucket = [];
+        byCmd.set(entry.command_id, bucket);
+      }
+      bucket.push(entry);
+      if (__metrics) __metrics.journalIndexed = (__metrics.journalIndexed ?? 0) + 1;
     }
   }
+  const EMPTY_JOURNAL = Object.freeze([]);
   for (const rec of classification.activeRecords.receipts) {
     const parentInst = activeInstanceById.get(rec.instanceId) ?? null;
-    const instJournal = activeJournalByInstId.get(rec.instanceId) ?? [];
-    const resCheck = validateReceiptResponseConsistency(rec, parentInst, instJournal, {
+    const matchingJournal =
+      activeJournalByInstCmd.get(rec.instanceId)?.get(rec.commandId) ?? EMPTY_JOURNAL;
+    if (__metrics) {
+      __metrics.receiptsChecked = (__metrics.receiptsChecked ?? 0) + 1;
+      __metrics.journalRowsVisited = (__metrics.journalRowsVisited ?? 0) + matchingJournal.length;
+    }
+    const resCheck = validateReceiptResponseConsistency(rec, parentInst, matchingJournal, {
       storeName: "receipts",
       requireInstance: false,
     });
@@ -2372,6 +2395,160 @@ export async function inspectBackupBundle(
   };
 }
 
+/**
+ * Secondary-indexed Map for `MemoryBpmsStore.journal`.
+ * Maintains O(1)-updated `#byInstance` and `#byInstanceCommand` indices across all write
+ * paths (`commitPlan`, `importBackup`, `runMigration`, `clearAll`) and direct test
+ * mutations (`store.journal.set/delete/clear`), while preserving `instanceof Map` and
+ * duplicate `(instance_id, command_id)` entries for P1 integrity validation.
+ */
+class IndexedJournalMap extends Map {
+  #byInstance = new Map();
+  #byInstanceCommand = new Map();
+  #malformedRows = new Map();
+  #byCommandMissingInst = new Map();
+  #indexedCoords = new Map();
+
+  constructor(entries = undefined) {
+    // Call super() with no args so private fields initialize before set() runs.
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) {
+        this.set(k, v);
+      }
+    }
+  }
+
+  set(key, value) {
+    if (super.has(key)) {
+      this.#unindex(key);
+    }
+    super.set(key, value);
+    this.#index(key, value);
+    return this;
+  }
+
+  delete(key) {
+    if (!super.has(key)) return false;
+    this.#unindex(key);
+    return super.delete(key);
+  }
+
+  clear() {
+    this.#byInstance.clear();
+    this.#byInstanceCommand.clear();
+    this.#malformedRows.clear();
+    this.#byCommandMissingInst.clear();
+    this.#indexedCoords.clear();
+    super.clear();
+  }
+
+  getByInstance(instanceId) {
+    const instMap = this.#byInstance.get(instanceId);
+    return instMap ? Array.from(instMap.values()) : [];
+  }
+
+  getByInstanceCommand(instanceId, commandId) {
+    const cmdMap = this.#byInstanceCommand.get(instanceId)?.get(commandId);
+    const matches = cmdMap ? Array.from(cmdMap.values()) : [];
+    if (this.#malformedRows.size > 0) {
+      for (const bad of this.#malformedRows.values()) matches.push(bad);
+    }
+    const missingInstMap = this.#byCommandMissingInst.get(commandId);
+    if (missingInstMap) {
+      for (const bad of missingInstMap.values()) matches.push(bad);
+    }
+    return matches;
+  }
+
+  #index(key, entry) {
+    if (!isPlainObject(entry)) {
+      this.#malformedRows.set(key, entry);
+      this.#indexedCoords.set(key, { malformed: true, instId: null, cmdId: null });
+      return;
+    }
+    const instId = entry.instance_id;
+    const cmdId = entry.command_id;
+    const hasInst = typeof instId === "string" && instId.length > 0;
+    const hasCmd = typeof cmdId === "string" && cmdId.length > 0;
+
+    if (hasInst) {
+      let instMap = this.#byInstance.get(instId);
+      if (!instMap) {
+        instMap = new Map();
+        this.#byInstance.set(instId, instMap);
+      }
+      instMap.set(key, entry);
+    }
+
+    if (hasInst && hasCmd) {
+      let byCmd = this.#byInstanceCommand.get(instId);
+      if (!byCmd) {
+        byCmd = new Map();
+        this.#byInstanceCommand.set(instId, byCmd);
+      }
+      let bucket = byCmd.get(cmdId);
+      if (!bucket) {
+        bucket = new Map();
+        byCmd.set(cmdId, bucket);
+      }
+      bucket.set(key, entry);
+    } else if (!hasInst && hasCmd) {
+      let bucket = this.#byCommandMissingInst.get(cmdId);
+      if (!bucket) {
+        bucket = new Map();
+        this.#byCommandMissingInst.set(cmdId, bucket);
+      }
+      bucket.set(key, entry);
+    }
+
+    this.#indexedCoords.set(key, {
+      malformed: false,
+      instId: hasInst ? instId : null,
+      cmdId: hasCmd ? cmdId : null,
+    });
+  }
+
+  #unindex(key) {
+    // Use recorded coordinates rather than live entry fields so in-place mutations cannot leak phantom index entries.
+    const coords = this.#indexedCoords.get(key);
+    this.#indexedCoords.delete(key);
+    if (!coords) return;
+
+    if (coords.malformed) {
+      this.#malformedRows.delete(key);
+      return;
+    }
+
+    const { instId, cmdId } = coords;
+    if (instId !== null) {
+      const instMap = this.#byInstance.get(instId);
+      if (instMap) {
+        instMap.delete(key);
+        if (instMap.size === 0) this.#byInstance.delete(instId);
+      }
+    }
+
+    if (instId !== null && cmdId !== null) {
+      const byCmd = this.#byInstanceCommand.get(instId);
+      if (byCmd) {
+        const bucket = byCmd.get(cmdId);
+        if (bucket) {
+          bucket.delete(key);
+          if (bucket.size === 0) byCmd.delete(cmdId);
+        }
+        if (byCmd.size === 0) this.#byInstanceCommand.delete(instId);
+      }
+    } else if (instId === null && cmdId !== null) {
+      const bucket = this.#byCommandMissingInst.get(cmdId);
+      if (bucket) {
+        bucket.delete(key);
+        if (bucket.size === 0) this.#byCommandMissingInst.delete(cmdId);
+      }
+    }
+  }
+}
+
 export class MemoryBpmsStore {
   constructor() {
     this.definitions = new Map();
@@ -2379,7 +2556,7 @@ export class MemoryBpmsStore {
     this.workItems = new Map();
     this.timers = new Map();
     this.receipts = new Map();
-    this.journal = new Map();
+    this.journal = new IndexedJournalMap();
     this.meta = new Map();
     this.archivedLegacy = new Map();
     this.onBeforeCommit = null;
@@ -2511,7 +2688,7 @@ export class MemoryBpmsStore {
       typeof commandId !== "string" ||
       commandId.length === 0
     ) {
-      return { receipt: null, instance: null, journal: [] };
+      return { receipt: null, instance: null, journal: [], journalLookupStatus: "ok" };
     }
     const key = makeReceiptKey(instanceId, commandId);
     const rec = this.receipts.get(key);
@@ -2521,14 +2698,19 @@ export class MemoryBpmsStore {
       : matchesReceiptIdentity(legacyRec, instanceId, commandId)
         ? legacyRec
         : null;
+    if (!matchedReceipt) {
+      // Zero journal reads and zero clones on the normal new-command path.
+      return { receipt: null, instance: null, journal: [], journalLookupStatus: "ok" };
+    }
     const inst = this.instances.get(instanceId) ?? null;
-    const journal = Array.from(this.journal.values())
-      .filter((j) => j.instance_id === instanceId)
+    const journal = this.journal
+      .getByInstanceCommand(instanceId, commandId)
       .map((j) => structuredClone(j));
     return {
-      receipt: matchedReceipt ? structuredClone(matchedReceipt) : null,
+      receipt: structuredClone(matchedReceipt),
       instance: inst ? structuredClone(inst) : null,
       journal,
+      journalLookupStatus: "ok",
     };
   }
 
@@ -2588,10 +2770,14 @@ export class MemoryBpmsStore {
   }
 
   async getJournal(instanceId) {
-    return Array.from(this.journal.values())
-      .filter((j) => j.instance_id === instanceId)
+    return this.journal
+      .getByInstance(instanceId)
       .map((j) => structuredClone(j))
-      .sort((a, b) => a.revision - b.revision);
+      .sort((a, b) => {
+        const ra = typeof a?.revision === "number" && Number.isFinite(a.revision) ? a.revision : Number.POSITIVE_INFINITY;
+        const rb = typeof b?.revision === "number" && Number.isFinite(b.revision) ? b.revision : Number.POSITIVE_INFINITY;
+        return ra < rb ? -1 : ra > rb ? 1 : 0;
+      });
   }
 
   async getMeta(key) {
@@ -2781,10 +2967,11 @@ export class MemoryBpmsStore {
           ],
         };
       }
-      const instJournal = Array.from(this.journal.values()).filter((j) => j.instance_id === instanceId);
+      const instJournal = this.journal.getByInstanceCommand(instanceId, commandId);
       const resCheck = validateReceiptResponseConsistency(existingReceipt, currentForReplay, instJournal, {
         storeName: "receipts",
         requireInstance: false,
+        journalLookupStatus: "ok",
       });
       if (!resCheck.ok) {
         return {
