@@ -60,6 +60,9 @@ jobs:
       - name: Run R11 interleaved worklist benchmark (base vs head)
         run: npm run bench:worklist -- --base-sha 96f1b67cedfb7eeb7abb65c51fe11a900c712a62 --rounds 2 --out bench-r11.json
 
+      - name: Run R12 interleaved worklist qualification benchmark (B0 vs B1 vs B2)
+        run: npm run bench:worklist:r12 -- --rounds 2 --out bench-r12.json
+
       - name: Build static site
         env:
           GITHUB_SHA: ${{ github.sha }}

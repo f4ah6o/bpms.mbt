@@ -120,7 +120,10 @@ function instrumentIdbWorkItems() {
   };
   IDBIndex.prototype.getAll = function (...args) {
     const req = origIndexGetAll.apply(this, args);
-    if (this.objectStore?.name === "workItems" && this.name === "by_role_status") {
+    if (
+      this.objectStore?.name === "workItems" &&
+      (this.name === "by_role_status" || this.name === "by_candidate_role" || this.name === "by_status")
+    ) {
       indexGetAllCalls += 1;
       req.addEventListener("success", () => {
         if (Array.isArray(req.result)) indexRowsFetched += req.result.length;
@@ -130,7 +133,10 @@ function instrumentIdbWorkItems() {
   };
   IDBIndex.prototype.openCursor = function (...args) {
     const req = origIndexOpenCursor.apply(this, args);
-    if (this.objectStore?.name === "workItems" && this.name === "by_role_status") {
+    if (
+      this.objectStore?.name === "workItems" &&
+      (this.name === "by_role_status" || this.name === "by_candidate_role" || this.name === "by_status")
+    ) {
       req.addEventListener("success", () => {
         if (req.result) indexRowsFetched += 1;
       });
@@ -456,5 +462,120 @@ test("R11 non-regression: Round 9 commitPlan and Round 10 listPendingTimers pres
   } finally {
     workProbe.restore();
     timerProbe.restore();
+  }
+});
+
+test("R12 IndexedDbBpmsStore v5: role-only, status-only, and admin+status use single-field indexes with 0 workItems.getAll()", async () => {
+  for (const n of [100, 1000, 10000]) {
+    const dbName = `r12_idb_v5_${n}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+    try {
+      const rows = [];
+      for (let i = 0; i < n; i++) {
+        rows.push(
+          makeWorkItem(i, {
+            role: i < 3 ? "rare_role" : "bulk_role",
+            status: i < 5 ? "open" : "completed",
+            createdAtMs: 50_000 + i,
+          }),
+        );
+      }
+      // Include a legacy row with missing status (must match role-only via by_candidate_role)
+      rows.push({
+        key: "legacy-no-status::a1",
+        instance_id: "legacy-no-status",
+        activation_id: "a1",
+        candidate_role: "rare_role",
+        created_at_ms: 40_000,
+      });
+      // Include a legacy row with missing candidate_role (must match status-only & admin+status via by_status)
+      rows.push({
+        key: "legacy-no-role::a1",
+        instance_id: "legacy-no-role",
+        activation_id: "a1",
+        status: "open",
+        created_at_ms: 40_001,
+      });
+      await seedIdbWorkItemsDirect(store, rows);
+
+      const spy = instrumentIdbWorkItems();
+      try {
+        // role-only -> by_candidate_role (3 normal + 1 missing-status = 4)
+        spy.reset();
+        const roleOnly = await store.listWorkItems({ role: "rare_role" });
+        const stRole = spy.read();
+        assert.equal(roleOnly.length, 4, `IDB N=${n} role-only count`);
+        assert.equal(stRole.storeGetAllCalls, 0, `IDB N=${n} role-only must not call workItems.getAll()`);
+        assert.equal(stRole.indexGetAllCalls, 1, `IDB N=${n} role-only must query by_candidate_role`);
+        assert.equal(stRole.indexRowsFetched, 4, `IDB N=${n} role-only rows fetched`);
+
+        // status-only -> by_status (5 normal + 1 missing-role = 6)
+        spy.reset();
+        const statusOnly = await store.listWorkItems({ status: "open" });
+        const stStatus = spy.read();
+        assert.equal(statusOnly.length, 6, `IDB N=${n} status-only count`);
+        assert.equal(stStatus.storeGetAllCalls, 0, `IDB N=${n} status-only must not call workItems.getAll()`);
+        assert.equal(stStatus.indexGetAllCalls, 1, `IDB N=${n} status-only must query by_status`);
+        assert.equal(stStatus.indexRowsFetched, 6, `IDB N=${n} status-only rows fetched`);
+
+        // admin+status -> by_status (same 6 open rows)
+        spy.reset();
+        const adminStatus = await store.listWorkItems({ role: "admin", status: "open" });
+        const stAdmin = spy.read();
+        assert.equal(adminStatus.length, 6, `IDB N=${n} admin+status count`);
+        assert.equal(stAdmin.storeGetAllCalls, 0, `IDB N=${n} admin+status must not call workItems.getAll()`);
+        assert.equal(stAdmin.indexGetAllCalls, 1, `IDB N=${n} admin+status must query by_status`);
+        assert.equal(stAdmin.indexRowsFetched, 6, `IDB N=${n} admin+status rows fetched`);
+
+        // 0-match role-only and admin+status -> 0 rows fetched
+        spy.reset();
+        assert.deepEqual(await store.listWorkItems({ role: "nobody" }), []);
+        assert.equal(spy.read().storeGetAllCalls, 0);
+        assert.equal(spy.read().indexRowsFetched, 0);
+
+        spy.reset();
+        assert.deepEqual(await store.listWorkItems({ role: "admin", status: "nonexistent" }), []);
+        assert.equal(spy.read().storeGetAllCalls, 0);
+        assert.equal(spy.read().indexRowsFetched, 0);
+      } finally {
+        spy.restore();
+      }
+    } finally {
+      await store.close();
+      await deleteDb(dbName);
+    }
+  }
+});
+
+test("R12 MemoryBpmsStore churn: 100/1000/10000 insert-update-delete cycles leave zero leaked buckets or entries", async () => {
+  for (const cycles of [100, 1000, 10000]) {
+    const store = new MemoryBpmsStore();
+    for (let i = 0; i < cycles; i++) {
+      const key = `inst-${i % 64}::act-${i}`;
+      const row = makeWorkItem(i, {
+        instanceId: `inst-${i % 64}`,
+        role: `role-${i % 8}`,
+        status: "open",
+        createdAtMs: 1000 + i,
+      });
+      store.workItems.set(key, row);
+      // Unchanged role/status fast-path (claim)
+      store.workItems.set(key, { ...row, assignee: `user-${i}` });
+      // Changed role & status
+      store.workItems.set(key, { ...row, candidate_role: `role-${(i + 1) % 8}`, status: "completed" });
+      if (i % 2 === 0) {
+        store.workItems.delete(key);
+      } else {
+        store.workItems.deleteByInstance(`inst-${i % 64}`);
+      }
+    }
+    store.workItems.clear();
+    assert.equal(store.workItems.size, 0);
+    const stats = store.workItems.getWorkItemIndexStats();
+    assert.equal(stats.byRoleBuckets, 0, `cycles=${cycles}: byRoleBuckets must be 0`);
+    assert.equal(stats.byStatusBuckets, 0, `cycles=${cycles}: byStatusBuckets must be 0`);
+    assert.equal(stats.byRoleStatusBuckets, 0, `cycles=${cycles}: byRoleStatusBuckets must be 0`);
+    assert.equal(stats.indexedCount, 0, `cycles=${cycles}: indexedCount must be 0`);
+    assert.equal(stats.insertSeqCount, 0, `cycles=${cycles}: insertSeqCount must be 0`);
   }
 });

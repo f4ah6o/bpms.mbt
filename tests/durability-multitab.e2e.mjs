@@ -1248,6 +1248,210 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r9BrowserCheck.claimWinners, 1, "2-tab concurrent claim must have exactly 1 winner");
     console.log("R11_BROWSER_IDB_JSON=" + JSON.stringify(r9BrowserCheck));
 
+    // Race 10 (Round 12): Real-browser Chromium IndexedDB v5 qualification:
+    // role-only (by_candidate_role), status-only & admin+status (by_status), role+status (by_role_status)
+    // at N=1000 + real Chromium v4 -> v5 schema upgrade verification
+    const r12BrowserCheck = await tabA.evaluate(
+      async ({ baseDbName }) => {
+        const r12Db = `${baseDbName}_r12_v5`;
+        const r12Ch = `ch_${r12Db}`;
+        const r12V4Db = `${baseDbName}_r12_v4_up`;
+        const baseNow = 1_990_000_000_000;
+        const store = new window.__bpms.IndexedDbBpmsStore({ dbName: r12Db, channelName: r12Ch });
+        try {
+          const rawDb = await store.open();
+          await new Promise((resolve, reject) => {
+            const tx = rawDb.transaction(["workItems"], "readwrite");
+            const ws = tx.objectStore("workItems");
+            for (let i = 0; i < 1000; i++) {
+              ws.put({
+                key: `r12-${String(i).padStart(4, "0")}::act-${i}`,
+                instance_id: `r12-${i}`,
+                activation_id: `act-${i}`,
+                node_id: "reviewRequest",
+                candidate_role: i < 5 ? "rare_role" : "bulk_role",
+                status: i < 8 ? "open" : "completed",
+                created_at_ms: baseNow + i,
+              });
+            }
+            // Legacy partial rows: missing status (for role-only), missing role (for status-only/admin+status)
+            ws.put({
+              key: "r12-legacy-no-status::act",
+              instance_id: "r12-leg-1",
+              activation_id: "act",
+              candidate_role: "rare_role",
+              created_at_ms: baseNow - 10,
+            });
+            ws.put({
+              key: "r12-legacy-no-role::act",
+              instance_id: "r12-leg-2",
+              activation_id: "act",
+              status: "open",
+              created_at_ms: baseNow - 5,
+            });
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+          });
+
+          const origStoreGetAll = IDBObjectStore.prototype.getAll;
+          const origIndexGetAll = IDBIndex.prototype.getAll;
+          let storeGetAllCalls = 0;
+          let indexGetAllCalls = 0;
+          let lastIndexName = null;
+          let rowsFetched = 0;
+
+          IDBObjectStore.prototype.getAll = function (...args) {
+            const req = origStoreGetAll.apply(this, args);
+            if (this.name === "workItems") {
+              storeGetAllCalls += 1;
+              req.addEventListener("success", () => {
+                if (Array.isArray(req.result)) rowsFetched += req.result.length;
+              });
+            }
+            return req;
+          };
+          IDBIndex.prototype.getAll = function (...args) {
+            const req = origIndexGetAll.apply(this, args);
+            if (this.objectStore?.name === "workItems") {
+              indexGetAllCalls += 1;
+              lastIndexName = this.name;
+              req.addEventListener("success", () => {
+                if (Array.isArray(req.result)) rowsFetched += req.result.length;
+              });
+            }
+            return req;
+          };
+
+          const measure = async (filter) => {
+            storeGetAllCalls = 0;
+            indexGetAllCalls = 0;
+            lastIndexName = null;
+            rowsFetched = 0;
+            const t0 = performance.now();
+            const res = await store.listWorkItems(filter);
+            const ms = Math.round((performance.now() - t0) * 1000) / 1000;
+            return {
+              storeGetAllCalls,
+              indexGetAllCalls,
+              indexName: lastIndexName,
+              rowsFetched,
+              returned: res.length,
+              ms,
+            };
+          };
+
+          let metrics;
+          try {
+            metrics = {
+              roleStatus: await measure({ role: "rare_role", status: "open" }),
+              roleOnly: await measure({ role: "rare_role" }),
+              statusOnly: await measure({ status: "open" }),
+              adminStatus: await measure({ role: "admin", status: "open" }),
+              zeroRoleOnly: await measure({ role: "no_such_role" }),
+              zeroAdminStatus: await measure({ role: "admin", status: "no_such_status" }),
+            };
+          } finally {
+            IDBObjectStore.prototype.getAll = origStoreGetAll;
+            IDBIndex.prototype.getAll = origIndexGetAll;
+          }
+
+          // Real Chromium v4 -> v5 schema upgrade check
+          await new Promise((resolve, reject) => {
+            const req = indexedDB.open(r12V4Db, 4);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+              db.createObjectStore("instances", { keyPath: "instance_id" });
+              const ws = db.createObjectStore("workItems", { keyPath: "key" });
+              ws.createIndex("by_instance", "instance_id", { unique: false });
+              ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+              const ts = db.createObjectStore("timers", { keyPath: "key" });
+              ts.createIndex("by_instance", "instance_id", { unique: false });
+              ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+              db.createObjectStore("receipts", { keyPath: "key" });
+              const js = db.createObjectStore("journal", { keyPath: "key" });
+              js.createIndex("by_instance", "instance_id", { unique: false });
+              js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+              db.createObjectStore("meta", { keyPath: "key" });
+              const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+              as.createIndex("by_store", "store", { unique: false });
+            };
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction(["workItems"], "readwrite");
+              tx.objectStore("workItems").put({
+                key: "v4-row::a1",
+                instance_id: "v4-row",
+                activation_id: "a1",
+                candidate_role: "patron",
+                status: "open",
+                created_at_ms: 123,
+              });
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
+          });
+
+          const upgradedStore = new window.__bpms.IndexedDbBpmsStore({
+            dbName: r12V4Db,
+            channelName: `ch_${r12V4Db}`,
+          });
+          let upgradeInfo;
+          try {
+            const upDb = await upgradedStore.open();
+            const metaV5 = await upgradedStore.getMeta(window.__bpms.MIGRATION_V5_META_KEY);
+            const roleRows = await upgradedStore.listWorkItems({ role: "patron" });
+            const adminRows = await upgradedStore.listWorkItems({ role: "admin", status: "open" });
+            upgradeInfo = {
+              version: upDb.version,
+              metaV5Status: metaV5?.status ?? null,
+              roleRows: roleRows.length,
+              adminRows: adminRows.length,
+            };
+          } finally {
+            await upgradedStore.close();
+          }
+
+          return { schemaVersion: rawDb.version, metrics, upgradeInfo };
+        } finally {
+          await store.close();
+          try {
+            indexedDB.deleteDatabase(r12Db);
+            indexedDB.deleteDatabase(r12V4Db);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      },
+      { baseDbName: dbName },
+    );
+    assert.equal(r12BrowserCheck.schemaVersion, 5);
+    assert.equal(r12BrowserCheck.metrics.roleStatus.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.roleStatus.indexName, "by_role_status");
+    assert.equal(r12BrowserCheck.metrics.roleStatus.rowsFetched, 5);
+    assert.equal(r12BrowserCheck.metrics.roleOnly.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.roleOnly.indexName, "by_candidate_role");
+    assert.equal(r12BrowserCheck.metrics.roleOnly.rowsFetched, 6);
+    assert.equal(r12BrowserCheck.metrics.statusOnly.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.statusOnly.indexName, "by_status");
+    assert.equal(r12BrowserCheck.metrics.statusOnly.rowsFetched, 9);
+    assert.equal(r12BrowserCheck.metrics.adminStatus.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.adminStatus.indexName, "by_status");
+    assert.equal(r12BrowserCheck.metrics.adminStatus.rowsFetched, 9);
+    assert.equal(r12BrowserCheck.metrics.zeroRoleOnly.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.zeroRoleOnly.rowsFetched, 0);
+    assert.equal(r12BrowserCheck.metrics.zeroAdminStatus.storeGetAllCalls, 0);
+    assert.equal(r12BrowserCheck.metrics.zeroAdminStatus.rowsFetched, 0);
+    assert.equal(r12BrowserCheck.upgradeInfo.version, 5);
+    assert.equal(r12BrowserCheck.upgradeInfo.metaV5Status, "completed");
+    assert.equal(r12BrowserCheck.upgradeInfo.roleRows, 1);
+    assert.equal(r12BrowserCheck.upgradeInfo.adminRows, 1);
+    console.log("R12_BROWSER_IDB_JSON=" + JSON.stringify(r12BrowserCheck));
+
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();
 
