@@ -142,7 +142,7 @@ function instrumentIdbWorkItems() {
 
 async function runWorker(repoDir, label) {
   await import("fake-indexeddb/auto");
-  const { MemoryBpmsStore, IndexedDbBpmsStore, DB_SCHEMA_VERSION } = await import(
+  const { BpmsRuntime, LIBRARY_RETURN_XML, MemoryBpmsStore, IndexedDbBpmsStore, DB_SCHEMA_VERSION } = await import(
     pathToFileURL(join(repoDir, "js/index.mjs")).href
   );
 
@@ -151,6 +151,8 @@ async function runWorker(repoDir, label) {
   const churn = {};
   const queries = [];
   const idbWrites = [];
+  const idbFootprint = [];
+  const upgradeCost = [];
 
   // 1. Memory retained overhead across N=100, 1000, 10000, 100000
   for (const n of [100, 1000, 10000, 100000]) {
@@ -203,11 +205,13 @@ async function runWorker(repoDir, label) {
     };
   }
 
-  // 3. IndexedDB (fake-indexeddb) query matrix at N=100, 1000, 10000 (role+status, role-only, status-only, admin+status)
+  // 3. IndexedDB (fake-indexeddb) query matrix & footprint at N=100, 1000, 10000
   for (const n of [100, 1000, 10000]) {
     const dbName = `r12_idb_${label}_${n}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
     try {
+      forceGc();
+      const heapBefore = process.memoryUsage().heapUsed;
       const db = await store.open();
       const seedRows = [];
       for (let i = 0; i < n; i++) {
@@ -229,6 +233,14 @@ async function runWorker(repoDir, label) {
         tx.onerror = () => reject(tx.error);
       });
       idbWrites.push({ size: n, seedMs: round3(performance.now() - w0) });
+      forceGc();
+      const heapAfter = process.memoryUsage().heapUsed;
+      const deltaHeap = Math.max(0, heapAfter - heapBefore);
+      idbFootprint.push({
+        size: n,
+        heapDeltaBytes: deltaHeap,
+        bytesPerItem: round3(deltaHeap / n),
+      });
 
       const queryDefs = [
         { tag: "role+status", filter: { role: "y", status: "open" } },
@@ -278,6 +290,139 @@ async function runWorker(repoDir, label) {
     }
   }
 
+  // 4. IndexedDB claimWorkItem / completeWorkItem update cost with N=1000 background rows
+  let idbUpdateCost = null;
+  {
+    const dbName = `r12_idb_upd_${label}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+    try {
+      let curNow = nowMs;
+      const rt = new BpmsRuntime({ store, clock: () => curNow });
+      const dep = await rt.deployDefinition({ xml: LIBRARY_RETURN_XML });
+      const db = await store.open();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(["workItems"], "readwrite");
+        const ws = tx.objectStore("workItems");
+        for (let i = 0; i < 1000; i++) {
+          ws.put(makeWorkItem(i, i % 10 === 0 ? "patron" : "bulk", i % 5 === 0 ? "open" : "completed", nowMs + i));
+        }
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+
+      const claimSamples = [];
+      const completeSamples = [];
+      for (let k = 0; k < 11; k++) {
+        curNow += 1000;
+        const instId = `upd-inst-${k}`;
+        const st = await rt.startInstance({
+          definitionVersionId: dep.definition.definitionVersionId,
+          instanceId: instId,
+          commandId: `cmd-start-${k}`,
+          actor: "patron-bench",
+        });
+        const openItem = st.instance.work_items.find((w) => w.status === "open");
+        const c0 = performance.now();
+        const cl = await rt.claimWorkItem({
+          instanceId: instId,
+          activationId: openItem.activation_id,
+          actor: "counter-bench",
+          actorRole: "library.counter",
+          commandId: `cmd-claim-${k}`,
+          expectedRevision: st.instance.revision,
+        });
+        const claimDt = performance.now() - c0;
+        if (!cl.ok) throw new Error(`claimWorkItem failed in ${label}: ${cl.error_code}`);
+
+        const m0 = performance.now();
+        const cp = await rt.completeWorkItem({
+          instanceId: instId,
+          activationId: openItem.activation_id,
+          actor: "counter-bench",
+          actorRole: "library.counter",
+          input: { returnChecked: true, returnNote: "bench" },
+          commandId: `cmd-complete-${k}`,
+        });
+        const completeDt = performance.now() - m0;
+        if (!cp.ok) throw new Error(`completeWorkItem failed in ${label}: ${cp.error_code}`);
+        if (k > 0) {
+          claimSamples.push(claimDt);
+          completeSamples.push(completeDt);
+        }
+      }
+
+      // Direct 100-row index-changing put updates on 1000-row workItems store
+      const p0 = performance.now();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(["workItems"], "readwrite");
+        const ws = tx.objectStore("workItems");
+        for (let i = 0; i < 100; i++) {
+          ws.put(makeWorkItem(i, "updated_role", "completed", nowMs + 50_000 + i));
+        }
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      const put100Ms = round3(performance.now() - p0);
+      idbUpdateCost = { claimSamples, completeSamples, put100Ms };
+    } finally {
+      await store.close();
+      await deleteDb(dbName);
+    }
+  }
+
+  // 5. v4 -> v5 schema upgrade cost across N=100, 1000, 10000 (B2 / v5 only)
+  if (DB_SCHEMA_VERSION >= 5) {
+    for (const n of [100, 1000, 10000]) {
+      const dbName = `r12_v4_to_v5_${n}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open(dbName, 4);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+          db.createObjectStore("instances", { keyPath: "instance_id" });
+          const ws = db.createObjectStore("workItems", { keyPath: "key" });
+          ws.createIndex("by_instance", "instance_id", { unique: false });
+          ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+          const ts = db.createObjectStore("timers", { keyPath: "key" });
+          ts.createIndex("by_instance", "instance_id", { unique: false });
+          ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+          db.createObjectStore("receipts", { keyPath: "key" });
+          const js = db.createObjectStore("journal", { keyPath: "key" });
+          js.createIndex("by_instance", "instance_id", { unique: false });
+          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+          db.createObjectStore("meta", { keyPath: "key" });
+          const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+          as.createIndex("by_store", "store", { unique: false });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(["workItems"], "readwrite");
+          const ws = tx.objectStore("workItems");
+          for (let i = 0; i < n; i++) {
+            ws.put(makeWorkItem(i, i % 10 === 0 ? "y" : "x", i % 5 === 0 ? "open" : "completed", nowMs + i));
+          }
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+
+      const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+      try {
+        const u0 = performance.now();
+        const db = await store.open();
+        const upgradeMs = round3(performance.now() - u0);
+        upgradeCost.push({ size: n, toVersion: db.version, upgradeMs });
+      } finally {
+        await store.close();
+        await deleteDb(dbName);
+      }
+    }
+  }
+
   console.log(
     `R12_WORKER_JSON=${JSON.stringify({
       label,
@@ -286,6 +431,9 @@ async function runWorker(repoDir, label) {
       memoryOverhead,
       churn,
       idbWrites,
+      idbFootprint,
+      idbUpdateCost,
+      upgradeCost,
       queries,
     })}`,
   );
@@ -388,6 +536,34 @@ async function main() {
       B2SeedMs: round3(median(runs.B2.map((r) => r.idbWrites[idx].seedMs))),
     }));
 
+    const idbFootprintSummary = runs.B2[0].idbFootprint.map((f, idx) => ({
+      size: f.size,
+      B0HeapDeltaBytes: Math.round(median(runs.B0.map((r) => r.idbFootprint[idx].heapDeltaBytes))),
+      B1HeapDeltaBytes: Math.round(median(runs.B1.map((r) => r.idbFootprint[idx].heapDeltaBytes))),
+      B2HeapDeltaBytes: Math.round(median(runs.B2.map((r) => r.idbFootprint[idx].heapDeltaBytes))),
+      B1BytesPerItem: round3(median(runs.B1.map((r) => r.idbFootprint[idx].bytesPerItem))),
+      B2BytesPerItem: round3(median(runs.B2.map((r) => r.idbFootprint[idx].bytesPerItem))),
+    }));
+
+    const idbUpdateSummary = {};
+    for (const lbl of ["B0", "B1", "B2"]) {
+      const claimSamples = runs[lbl].flatMap((r) => r.idbUpdateCost.claimSamples);
+      const completeSamples = runs[lbl].flatMap((r) => r.idbUpdateCost.completeSamples);
+      idbUpdateSummary[lbl] = {
+        claimMedianMs: round3(median(claimSamples)),
+        claimP95Ms: round3(percentile(claimSamples, 95)),
+        completeMedianMs: round3(median(completeSamples)),
+        completeP95Ms: round3(percentile(completeSamples, 95)),
+        put100MedianMs: round3(median(runs[lbl].map((r) => r.idbUpdateCost.put100Ms))),
+      };
+    }
+
+    const upgradeCostSummary = runs.B2[0].upgradeCost.map((u, idx) => ({
+      size: u.size,
+      toVersion: u.toVersion,
+      medianMs: round3(median(runs.B2.map((r) => r.upgradeCost[idx].upgradeMs))),
+    }));
+
     const queryKeys = runs.B2[0].queries.map((q) => q.key);
     const idbQuerySummary = queryKeys.map((key) => {
       const b1Rows = runs.B1.map((r) => r.queries.find((q) => q.key === key));
@@ -430,6 +606,9 @@ async function main() {
       memorySummary,
       churnSummary,
       idbWriteSummary,
+      idbFootprintSummary,
+      idbUpdateSummary,
+      upgradeCostSummary,
       idbQuerySummary,
     };
 

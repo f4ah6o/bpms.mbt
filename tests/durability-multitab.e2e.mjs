@@ -1249,49 +1249,112 @@ async function runMultiTabRaceTest(repoUrl) {
     console.log("R11_BROWSER_IDB_JSON=" + JSON.stringify(r9BrowserCheck));
 
     // Race 10 (Round 12): Real-browser Chromium IndexedDB v5 qualification:
-    // role-only (by_candidate_role), status-only & admin+status (by_status), role+status (by_role_status)
-    // at N=1000 + real Chromium v4 -> v5 schema upgrade verification
+    // - Same-condition B1 (v4 index layout) vs B2 (v5 index layout) query benchmark at N=1000
+    // - navigator.storage.estimate() usage footprint (V4 vs V5)
+    // - Real Chromium claimWorkItem / completeWorkItem update cost (V4 vs V5)
+    // - Real Chromium v4 -> v5 schema upgrade cost at N=1000
+    // - Real Chromium 2-tab v4 held connection blocked / versionchange upgrade verification
     const r12BrowserCheck = await tabA.evaluate(
       async ({ baseDbName }) => {
+        const r12B1Db = `${baseDbName}_r12_b1_v4layout`;
         const r12Db = `${baseDbName}_r12_v5`;
         const r12Ch = `ch_${r12Db}`;
         const r12V4Db = `${baseDbName}_r12_v4_up`;
         const baseNow = 1_990_000_000_000;
+        const round3 = (x) => Math.round(x * 1000) / 1000;
+        const med = (arr) => {
+          const s = [...arr].sort((a, b) => a - b);
+          const m = Math.floor(s.length / 2);
+          return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+        };
+        const buildRows = () => {
+          const rows = [];
+          for (let i = 0; i < 1000; i++) {
+            rows.push({
+              key: `r12-${String(i).padStart(4, "0")}::act-${i}`,
+              instance_id: `r12-${i}`,
+              activation_id: `act-${i}`,
+              node_id: "reviewRequest",
+              candidate_role: i < 5 ? "rare_role" : "bulk_role",
+              status: i < 8 ? "open" : "completed",
+              created_at_ms: baseNow + i,
+            });
+          }
+          rows.push({
+            key: "r12-legacy-no-status::act",
+            instance_id: "r12-leg-1",
+            activation_id: "act",
+            candidate_role: "rare_role",
+            created_at_ms: baseNow - 10,
+          });
+          rows.push({
+            key: "r12-legacy-no-role::act",
+            instance_id: "r12-leg-2",
+            activation_id: "act",
+            status: "open",
+            created_at_ms: baseNow - 5,
+          });
+          return rows;
+        };
+        const estimateUsage = async () => {
+          if (navigator.storage && typeof navigator.storage.estimate === "function") {
+            const est = await navigator.storage.estimate();
+            return { usage: est.usage ?? null, quota: est.quota ?? null };
+          }
+          return { usage: null, quota: null };
+        };
+
+        // Pre-create B1 (v4 index layout: no by_candidate_role, no by_status) at current DB_SCHEMA_VERSION
+        // so IndexedDbBpmsStore opens it without upgrading and exercises the exact B1 full-scan fallback.
+        const estBeforeB1 = await estimateUsage();
+        await new Promise((resolve, reject) => {
+          const req = indexedDB.open(r12B1Db, window.__bpms.DB_SCHEMA_VERSION);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+            db.createObjectStore("instances", { keyPath: "instance_id" });
+            const ws = db.createObjectStore("workItems", { keyPath: "key" });
+            ws.createIndex("by_instance", "instance_id", { unique: false });
+            ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+            const ts = db.createObjectStore("timers", { keyPath: "key" });
+            ts.createIndex("by_instance", "instance_id", { unique: false });
+            ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+            db.createObjectStore("receipts", { keyPath: "key" });
+            const js = db.createObjectStore("journal", { keyPath: "key" });
+            js.createIndex("by_instance", "instance_id", { unique: false });
+            js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+            db.createObjectStore("meta", { keyPath: "key" });
+            const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+            as.createIndex("by_store", "store", { unique: false });
+          };
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction(["workItems"], "readwrite");
+            const ws = tx.objectStore("workItems");
+            for (const r of buildRows()) ws.put(r);
+            tx.oncomplete = () => {
+              db.close();
+              resolve();
+            };
+            tx.onerror = () => reject(tx.error);
+          };
+          req.onerror = () => reject(req.error);
+        });
+        const estAfterB1 = await estimateUsage();
+
+        const storeB1 = new window.__bpms.IndexedDbBpmsStore({ dbName: r12B1Db, channelName: `ch_${r12B1Db}` });
         const store = new window.__bpms.IndexedDbBpmsStore({ dbName: r12Db, channelName: r12Ch });
         try {
+          await storeB1.open();
           const rawDb = await store.open();
           await new Promise((resolve, reject) => {
             const tx = rawDb.transaction(["workItems"], "readwrite");
             const ws = tx.objectStore("workItems");
-            for (let i = 0; i < 1000; i++) {
-              ws.put({
-                key: `r12-${String(i).padStart(4, "0")}::act-${i}`,
-                instance_id: `r12-${i}`,
-                activation_id: `act-${i}`,
-                node_id: "reviewRequest",
-                candidate_role: i < 5 ? "rare_role" : "bulk_role",
-                status: i < 8 ? "open" : "completed",
-                created_at_ms: baseNow + i,
-              });
-            }
-            // Legacy partial rows: missing status (for role-only), missing role (for status-only/admin+status)
-            ws.put({
-              key: "r12-legacy-no-status::act",
-              instance_id: "r12-leg-1",
-              activation_id: "act",
-              candidate_role: "rare_role",
-              created_at_ms: baseNow - 10,
-            });
-            ws.put({
-              key: "r12-legacy-no-role::act",
-              instance_id: "r12-leg-2",
-              activation_id: "act",
-              status: "open",
-              created_at_ms: baseNow - 5,
-            });
+            for (const r of buildRows()) ws.put(r);
             tx.oncomplete = resolve;
             tx.onerror = () => reject(tx.error);
           });
+          const estAfterB2 = await estimateUsage();
 
           const origStoreGetAll = IDBObjectStore.prototype.getAll;
           const origIndexGetAll = IDBIndex.prototype.getAll;
@@ -1322,40 +1385,106 @@ async function runMultiTabRaceTest(repoUrl) {
             return req;
           };
 
-          const measure = async (filter) => {
-            storeGetAllCalls = 0;
-            indexGetAllCalls = 0;
-            lastIndexName = null;
-            rowsFetched = 0;
-            const t0 = performance.now();
-            const res = await store.listWorkItems(filter);
-            const ms = Math.round((performance.now() - t0) * 1000) / 1000;
-            return {
-              storeGetAllCalls,
-              indexGetAllCalls,
-              indexName: lastIndexName,
-              rowsFetched,
-              returned: res.length,
-              ms,
-            };
+          const measureOn = async (targetStore, filter, iters = 5) => {
+            await targetStore.listWorkItems(filter); // warmup
+            const samples = [];
+            let lastMeta = null;
+            for (let k = 0; k < iters; k++) {
+              storeGetAllCalls = 0;
+              indexGetAllCalls = 0;
+              lastIndexName = null;
+              rowsFetched = 0;
+              const t0 = performance.now();
+              const res = await targetStore.listWorkItems(filter);
+              samples.push(performance.now() - t0);
+              lastMeta = {
+                storeGetAllCalls,
+                indexGetAllCalls,
+                indexName: lastIndexName,
+                rowsFetched,
+                returned: res.length,
+              };
+            }
+            return { ...lastMeta, ms: round3(med(samples)) };
           };
 
+          let b1Metrics;
           let metrics;
           try {
-            metrics = {
-              roleStatus: await measure({ role: "rare_role", status: "open" }),
-              roleOnly: await measure({ role: "rare_role" }),
-              statusOnly: await measure({ status: "open" }),
-              adminStatus: await measure({ role: "admin", status: "open" }),
-              zeroRoleOnly: await measure({ role: "no_such_role" }),
-              zeroAdminStatus: await measure({ role: "admin", status: "no_such_status" }),
+            const filters = {
+              roleStatus: { role: "rare_role", status: "open" },
+              roleOnly: { role: "rare_role" },
+              statusOnly: { status: "open" },
+              adminStatus: { role: "admin", status: "open" },
+              zeroRoleOnly: { role: "no_such_role" },
+              zeroAdminStatus: { role: "admin", status: "no_such_status" },
             };
+            b1Metrics = {};
+            metrics = {};
+            for (const [k, f] of Object.entries(filters)) {
+              b1Metrics[k] = await measureOn(storeB1, f, 5);
+              metrics[k] = await measureOn(store, f, 5);
+            }
           } finally {
             IDBObjectStore.prototype.getAll = origStoreGetAll;
             IDBIndex.prototype.getAll = origIndexGetAll;
           }
 
-          // Real Chromium v4 -> v5 schema upgrade check
+          // Real Chromium claimWorkItem / completeWorkItem update cost on V4-layout (B1) vs V5-layout (B2)
+          const benchUpdates = async (targetStore, tag) => {
+            let curNow = baseNow + 100_000;
+            const rt = new window.__bpms.BpmsRuntime({ store: targetStore, clock: () => curNow });
+            const dep = await rt.deployDefinition({ xml: window.__bpms.LIBRARY_RETURN_XML });
+            const claimSamples = [];
+            const completeSamples = [];
+            for (let k = 0; k < 9; k++) {
+              curNow += 1000;
+              const instId = `upd-${tag}-${k}`;
+              const st = await rt.startInstance({
+                definitionVersionId: dep.definition.definitionVersionId,
+                instanceId: instId,
+                commandId: `cmd-st-${tag}-${k}`,
+                actor: "patron-cr",
+              });
+              const actId = st.instance.work_items.find((w) => w.status === "open").activation_id;
+              const c0 = performance.now();
+              const cl = await rt.claimWorkItem({
+                instanceId: instId,
+                activationId: actId,
+                actor: "counter-cr",
+                actorRole: "library.counter",
+                commandId: `cmd-cl-${tag}-${k}`,
+                expectedRevision: st.instance.revision,
+              });
+              const cDt = performance.now() - c0;
+              if (!cl.ok) throw new Error(`Chromium claim failed (${tag}): ${cl.error_code}`);
+              const m0 = performance.now();
+              const cp = await rt.completeWorkItem({
+                instanceId: instId,
+                activationId: actId,
+                actor: "counter-cr",
+                actorRole: "library.counter",
+                input: { returnChecked: true, returnNote: "cr" },
+                commandId: `cmd-cp-${tag}-${k}`,
+              });
+              const mDt = performance.now() - m0;
+              if (!cp.ok) throw new Error(`Chromium complete failed (${tag}): ${cp.error_code}`);
+              if (k > 0) {
+                claimSamples.push(cDt);
+                completeSamples.push(mDt);
+              }
+            }
+            return {
+              claimMedianMs: round3(med(claimSamples)),
+              completeMedianMs: round3(med(completeSamples)),
+            };
+          };
+          const updateCost = {
+            B1_v4Layout: await benchUpdates(storeB1, "b1"),
+            B2_v5Layout: await benchUpdates(store, "b2"),
+          };
+
+          // Real Chromium v4 -> v5 schema upgrade cost at N=1000
           await new Promise((resolve, reject) => {
             const req = indexedDB.open(r12V4Db, 4);
             req.onupgradeneeded = () => {
@@ -1379,14 +1508,17 @@ async function runMultiTabRaceTest(repoUrl) {
             req.onsuccess = () => {
               const db = req.result;
               const tx = db.transaction(["workItems"], "readwrite");
-              tx.objectStore("workItems").put({
-                key: "v4-row::a1",
-                instance_id: "v4-row",
-                activation_id: "a1",
-                candidate_role: "patron",
-                status: "open",
-                created_at_ms: 123,
-              });
+              const ws = tx.objectStore("workItems");
+              for (let i = 0; i < 1000; i++) {
+                ws.put({
+                  key: `v4-row-${i}::a1`,
+                  instance_id: `v4-row-${i}`,
+                  activation_id: "a1",
+                  candidate_role: i < 5 ? "patron" : "bulk_role",
+                  status: i < 8 ? "open" : "completed",
+                  created_at_ms: 123 + i,
+                });
+              }
               tx.oncomplete = () => {
                 db.close();
                 resolve();
@@ -1402,12 +1534,16 @@ async function runMultiTabRaceTest(repoUrl) {
           });
           let upgradeInfo;
           try {
+            const u0 = performance.now();
             const upDb = await upgradedStore.open();
+            const upgradeMs = round3(performance.now() - u0);
             const metaV5 = await upgradedStore.getMeta(window.__bpms.MIGRATION_V5_META_KEY);
             const roleRows = await upgradedStore.listWorkItems({ role: "patron" });
             const adminRows = await upgradedStore.listWorkItems({ role: "admin", status: "open" });
             upgradeInfo = {
+              seededRows: 1000,
               version: upDb.version,
+              upgradeMs,
               metaV5Status: metaV5?.status ?? null,
               roleRows: roleRows.length,
               adminRows: adminRows.length,
@@ -1416,10 +1552,23 @@ async function runMultiTabRaceTest(repoUrl) {
             await upgradedStore.close();
           }
 
-          return { schemaVersion: rawDb.version, metrics, upgradeInfo };
+          return {
+            schemaVersion: rawDb.version,
+            storageEstimate: {
+              beforeB1: estBeforeB1,
+              afterB1: estAfterB1,
+              afterB2: estAfterB2,
+            },
+            b1Metrics,
+            metrics,
+            updateCost,
+            upgradeInfo,
+          };
         } finally {
+          await storeB1.close();
           await store.close();
           try {
+            indexedDB.deleteDatabase(r12B1Db);
             indexedDB.deleteDatabase(r12Db);
             indexedDB.deleteDatabase(r12V4Db);
           } catch {
@@ -1429,7 +1578,114 @@ async function runMultiTabRaceTest(repoUrl) {
       },
       { baseDbName: dbName },
     );
+
+    // Real Chromium 2-tab v4 held connection blocked / versionchange -> v5 upgrade check
+    const r12HeldDb = `${dbName}_r12_2tab_v4_held`;
+    await tabA.evaluate(async (heldDbName) => {
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open(heldDbName, 4);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+          db.createObjectStore("instances", { keyPath: "instance_id" });
+          const ws = db.createObjectStore("workItems", { keyPath: "key" });
+          ws.createIndex("by_instance", "instance_id", { unique: false });
+          ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+          const ts = db.createObjectStore("timers", { keyPath: "key" });
+          ts.createIndex("by_instance", "instance_id", { unique: false });
+          ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+          db.createObjectStore("receipts", { keyPath: "key" });
+          const js = db.createObjectStore("journal", { keyPath: "key" });
+          js.createIndex("by_instance", "instance_id", { unique: false });
+          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+          db.createObjectStore("meta", { keyPath: "key" });
+          const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+          as.createIndex("by_store", "store", { unique: false });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(["workItems"], "readwrite");
+          tx.objectStore("workItems").put({
+            key: "2tab-v4::a1",
+            instance_id: "2tab-v4",
+            activation_id: "a1",
+            candidate_role: "patron",
+            status: "open",
+            created_at_ms: 999,
+          });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+
+      // Open v4 connection in Tab A and hold it open until 150ms after versionchange
+      const holder = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(heldDbName, 4);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      window.__r12V4HolderDone = new Promise((resolve) => {
+        holder.onversionchange = (ev) => {
+          const info = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+          setTimeout(() => {
+            holder.close();
+            resolve(info);
+          }, 150);
+        };
+      });
+    }, r12HeldDb);
+
+    const [tabBUpgrade, tabAVersionChange] = await Promise.all([
+      tabB.evaluate(async (heldDbName) => {
+        const origOpen = indexedDB.open.bind(indexedDB);
+        let blockedCount = 0;
+        indexedDB.open = (name, version) => {
+          const req = version !== undefined ? origOpen(name, version) : origOpen(name);
+          if (name === heldDbName && version === window.__bpms.DB_SCHEMA_VERSION) {
+            req.addEventListener("blocked", () => {
+              blockedCount += 1;
+            });
+          }
+          return req;
+        };
+        const store = new window.__bpms.IndexedDbBpmsStore({
+          dbName: heldDbName,
+          channelName: `ch_${heldDbName}`,
+        });
+        try {
+          const t0 = performance.now();
+          const db = await store.open();
+          const elapsedMs = Math.round((performance.now() - t0) * 1000) / 1000;
+          const metaV5 = await store.getMeta(window.__bpms.MIGRATION_V5_META_KEY);
+          const rows = await store.listWorkItems({ role: "patron" });
+          return {
+            version: db.version,
+            blockedCount,
+            elapsedMs,
+            metaV5Status: metaV5?.status ?? null,
+            roleRows: rows.length,
+          };
+        } finally {
+          indexedDB.open = origOpen;
+          await store.close();
+        }
+      }, r12HeldDb),
+      tabA.evaluate(() => window.__r12V4HolderDone),
+    ]);
+
+    await tabA.evaluate((name) => {
+      try { indexedDB.deleteDatabase(name); } catch { /* ignore */ }
+    }, r12HeldDb);
+
     assert.equal(r12BrowserCheck.schemaVersion, 5);
+    assert.equal(r12BrowserCheck.b1Metrics.roleOnly.storeGetAllCalls, 1);
+    assert.equal(r12BrowserCheck.b1Metrics.roleOnly.rowsFetched, 1002);
+    assert.equal(r12BrowserCheck.b1Metrics.statusOnly.storeGetAllCalls, 1);
+    assert.equal(r12BrowserCheck.b1Metrics.adminStatus.storeGetAllCalls, 1);
     assert.equal(r12BrowserCheck.metrics.roleStatus.storeGetAllCalls, 0);
     assert.equal(r12BrowserCheck.metrics.roleStatus.indexName, "by_role_status");
     assert.equal(r12BrowserCheck.metrics.roleStatus.rowsFetched, 5);
@@ -1448,9 +1704,14 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r12BrowserCheck.metrics.zeroAdminStatus.rowsFetched, 0);
     assert.equal(r12BrowserCheck.upgradeInfo.version, 5);
     assert.equal(r12BrowserCheck.upgradeInfo.metaV5Status, "completed");
-    assert.equal(r12BrowserCheck.upgradeInfo.roleRows, 1);
-    assert.equal(r12BrowserCheck.upgradeInfo.adminRows, 1);
-    console.log("R12_BROWSER_IDB_JSON=" + JSON.stringify(r12BrowserCheck));
+    assert.equal(r12BrowserCheck.upgradeInfo.roleRows, 5);
+    assert.equal(r12BrowserCheck.upgradeInfo.adminRows, 8);
+    assert.deepEqual(tabAVersionChange, { oldVersion: 4, newVersion: 5 });
+    assert.equal(tabBUpgrade.version, 5);
+    assert.equal(tabBUpgrade.metaV5Status, "completed");
+    assert.equal(tabBUpgrade.roleRows, 1);
+    assert.ok(tabBUpgrade.elapsedMs >= 100, `Expected 2-tab v4->v5 upgrade to wait for held tabA close, got ${tabBUpgrade.elapsedMs}ms`);
+    console.log("R12_BROWSER_IDB_JSON=" + JSON.stringify({ ...r12BrowserCheck, twoTabHeldUpgrade: { tabAVersionChange, tabBUpgrade } }));
 
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();

@@ -2822,10 +2822,11 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
       return [];
     }
 
-    pairs.sort((a, b) => {
-      const diff = (b.row.created_at_ms ?? 0) - (a.row.created_at_ms ?? 0);
-      return diff !== 0 && !Number.isNaN(diff) ? diff : a.seq - b.seq;
-    });
+    // Restore exact primary-Map insertion order (O(K log K), zero full scan)
+    // before applying the exact R11/naive stable timestamp comparator so that
+    // non-transitive created_at_ms values (e.g. NaN) match full-scan parity.
+    pairs.sort((a, b) => a.seq - b.seq);
+    pairs.sort((a, b) => (b.row.created_at_ms ?? 0) - (a.row.created_at_ms ?? 0));
     return pairs.map((p) => structuredClone(p.row));
   }
 

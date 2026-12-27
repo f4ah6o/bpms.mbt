@@ -666,3 +666,100 @@ test("R12 regression: role-only / status-only ordering parity with naive full sc
     }
   }
 });
+
+test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and upgrades cleanly on close", async () => {
+  const dbName = `r12_v4_held_blocked_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  // Seed a v4 database
+  await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 4);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+      db.createObjectStore("instances", { keyPath: "instance_id" });
+      const ws = db.createObjectStore("workItems", { keyPath: "key" });
+      ws.createIndex("by_instance", "instance_id", { unique: false });
+      ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+      const ts = db.createObjectStore("timers", { keyPath: "key" });
+      ts.createIndex("by_instance", "instance_id", { unique: false });
+      ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+      db.createObjectStore("receipts", { keyPath: "key" });
+      const js = db.createObjectStore("journal", { keyPath: "key" });
+      js.createIndex("by_instance", "instance_id", { unique: false });
+      js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+      db.createObjectStore("meta", { keyPath: "key" });
+      const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+      as.createIndex("by_store", "store", { unique: false });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(["workItems"], "readwrite");
+      tx.objectStore("workItems").put({
+        key: "held-v4::a1",
+        instance_id: "held-v4",
+        activation_id: "a1",
+        candidate_role: "patron",
+        status: "open",
+        created_at_ms: 500,
+      });
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  // Hold a v4 connection open and delay close until after versionchange/blocked fires
+  let versionChangeEvent = null;
+  let blockedCount = 0;
+  const holderDb = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 4);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  holderDb.onversionchange = (ev) => {
+    versionChangeEvent = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+    setTimeout(() => {
+      holderDb.close();
+    }, 40);
+  };
+
+  const origOpen = indexedDB.open.bind(indexedDB);
+  indexedDB.open = (name, version) => {
+    const req = version !== undefined ? origOpen(name, version) : origOpen(name);
+    if (name === dbName && version === DB_SCHEMA_VERSION) {
+      req.addEventListener("blocked", () => {
+        blockedCount += 1;
+      });
+    }
+    return req;
+  };
+
+  const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+  try {
+    const t0 = performance.now();
+    const db = await store.open();
+    const elapsedMs = performance.now() - t0;
+    assert.equal(db.version, DB_SCHEMA_VERSION);
+    assert.deepEqual(versionChangeEvent, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
+    assert.ok(blockedCount >= 1, `Expected blocked event while v4 connection held open, got ${blockedCount}`);
+    assert.ok(elapsedMs >= 30, `Expected upgrade to wait for held v4 close, elapsedMs=${elapsedMs}`);
+
+    const metaV5 = await store.getMeta(MIGRATION_V5_META_KEY);
+    assert.equal(metaV5?.status, "completed");
+    assert.equal(metaV5?.fromVersion, 4);
+    const rows = await store.listWorkItems({ role: "patron" });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].key, "held-v4::a1");
+  } finally {
+    indexedDB.open = origOpen;
+    try {
+      holderDb.close();
+    } catch {
+      // Ignore already closed
+    }
+    await store.close();
+    await deleteDb(dbName);
+  }
+});
