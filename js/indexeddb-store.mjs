@@ -1,9 +1,10 @@
 /**
- * Browser IndexedDB durable adapter for bpms.mbt (schema v4).
+ * Browser IndexedDB durable adapter for bpms.mbt (schema v5).
  *
- * Maintains `bpms_mbt_v1` at physical version 4 so v1/v2/v3-pinned clients cannot
+ * Maintains `bpms_mbt_v1` at physical version 5 so v1–v4-pinned clients cannot
  * overwrite migrated state, uses unambiguous JSON composite keys for receipts,
  * indexes `journal` by non-unique composite `by_instance_command` (`["instance_id", "command_id"]`),
+ * indexes `workItems` by `by_role_status`, `by_candidate_role`, and `by_status`,
  * adds `meta` and `archivedLegacy` stores, and executes all state commits,
  * migrations, and safe backup restores inside single atomic readwrite
  * transactions with BroadcastChannel multi-tab sync.
@@ -17,6 +18,7 @@ import {
   MIGRATION_META_KEY,
   MIGRATION_V3_META_KEY,
   MIGRATION_V4_META_KEY,
+  MIGRATION_V5_META_KEY,
   PRODUCTION_CHANNEL_NAME,
   detectPayloadHashVersion,
   makeReceiptKey,
@@ -115,6 +117,8 @@ export class IndexedDbBpmsStore {
           const ws = db.createObjectStore("workItems", { keyPath: "key" });
           ws.createIndex("by_instance", "instance_id", { unique: false });
           ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+          ws.createIndex("by_candidate_role", "candidate_role", { unique: false });
+          ws.createIndex("by_status", "status", { unique: false });
         }
         if (!db.objectStoreNames.contains("timers")) {
           const ts = db.createObjectStore("timers", { keyPath: "key" });
@@ -143,10 +147,20 @@ export class IndexedDbBpmsStore {
           const oldVer = ev.oldVersion ?? 0;
           const metaStore = upgradeTx.objectStore("meta");
           const journalStore = upgradeTx.objectStore("journal");
+          const workStore = upgradeTx.objectStore("workItems");
           if (!journalStore.indexNames.contains("by_instance_command")) {
             journalStore.createIndex("by_instance_command", ["instance_id", "command_id"], {
               unique: false,
             });
+          }
+          if (!workStore.indexNames.contains("by_role_status")) {
+            workStore.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+          }
+          if (!workStore.indexNames.contains("by_candidate_role")) {
+            workStore.createIndex("by_candidate_role", "candidate_role", { unique: false });
+          }
+          if (!workStore.indexNames.contains("by_status")) {
+            workStore.createIndex("by_status", "status", { unique: false });
           }
           const getReq = metaStore.get(MIGRATION_META_KEY);
           getReq.onsuccess = () => {
@@ -211,6 +225,14 @@ export class IndexedDbBpmsStore {
                 indexName: "by_instance_command",
                 updatedAtMs: Date.now(),
               });
+              metaStore.put({
+                key: MIGRATION_V5_META_KEY,
+                status: "completed",
+                schemaVersion: DB_SCHEMA_VERSION,
+                fromVersion: oldVer,
+                indexNames: ["by_candidate_role", "by_status"],
+                updatedAtMs: Date.now(),
+              });
               if (typeof this.onBeforeUpgradeCommit === "function") {
                 try {
                   this.onBeforeUpgradeCommit(upgradeTx, plan);
@@ -238,6 +260,14 @@ export class IndexedDbBpmsStore {
               indexName: "by_instance_command",
               updatedAtMs: Date.now(),
             });
+            metaStore.put({
+              key: MIGRATION_V5_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: 0,
+              indexNames: ["by_candidate_role", "by_status"],
+              updatedAtMs: Date.now(),
+            });
           } else if (oldVer < 4) {
             metaStore.put({
               key: MIGRATION_V4_META_KEY,
@@ -247,12 +277,41 @@ export class IndexedDbBpmsStore {
               indexName: "by_instance_command",
               updatedAtMs: Date.now(),
             });
+            metaStore.put({
+              key: MIGRATION_V5_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: oldVer,
+              indexNames: ["by_candidate_role", "by_status"],
+              updatedAtMs: Date.now(),
+            });
             if (typeof this.onBeforeUpgradeCommit === "function") {
               try {
                 this.onBeforeUpgradeCommit(upgradeTx, {
                   fromVersion: oldVer,
                   toVersion: DB_SCHEMA_VERSION,
-                  indexName: "by_instance_command",
+                  indexNames: ["by_instance_command", "by_candidate_role", "by_status"],
+                });
+              } catch (hookErr) {
+                upgradeAbortError = hookErr;
+                upgradeTx.abort();
+              }
+            }
+          } else if (oldVer < 5) {
+            metaStore.put({
+              key: MIGRATION_V5_META_KEY,
+              status: "completed",
+              schemaVersion: DB_SCHEMA_VERSION,
+              fromVersion: oldVer,
+              indexNames: ["by_candidate_role", "by_status"],
+              updatedAtMs: Date.now(),
+            });
+            if (typeof this.onBeforeUpgradeCommit === "function") {
+              try {
+                this.onBeforeUpgradeCommit(upgradeTx, {
+                  fromVersion: oldVer,
+                  toVersion: DB_SCHEMA_VERSION,
+                  indexNames: ["by_candidate_role", "by_status"],
                 });
               } catch (hookErr) {
                 upgradeAbortError = hookErr;
@@ -686,20 +745,25 @@ export class IndexedDbBpmsStore {
     const tx = db.transaction(["workItems"], "readonly");
     const workStore = tx.objectStore("workItems");
     let rows;
-    const useRoleStatusIndex =
-      typeof role === "string" &&
-      role.length > 0 &&
-      role !== "admin" &&
-      typeof status === "string" &&
-      status.length > 0 &&
-      workStore.indexNames.contains("by_role_status");
-    if (useRoleStatusIndex) {
-      // Why only (non-admin role + status): by_role_status already exists in schema v4
-      // without a DB version bump. role-only cannot use this compound index because IDB
-      // omits records with missing/null status, and status-only / admin+status do not
-      // justify a v5 migration (versionchange/blocked across open tabs).
+    const hasRole = typeof role === "string" && role.length > 0 && role !== "admin";
+    const hasStatus = typeof status === "string" && status.length > 0;
+    const noRoleFilter = !role || role === "admin";
+    const noStatusFilter = !status;
+
+    if (hasRole && hasStatus && workStore.indexNames.contains("by_role_status")) {
       const range = IDBKeyRange.only([role, status]);
       rows = await reqPromise(workStore.index("by_role_status").getAll(range));
+    } else if (hasRole && noStatusFilter && workStore.indexNames.contains("by_candidate_role")) {
+      // Why single-field by_candidate_role instead of a by_role_status prefix range:
+      // IndexedDB omits records with missing/null/non-key status from compound [candidate_role, status],
+      // whereas by_candidate_role matches every record with candidate_role === role regardless of status.
+      const range = IDBKeyRange.only(role);
+      rows = await reqPromise(workStore.index("by_candidate_role").getAll(range));
+    } else if (noRoleFilter && hasStatus && workStore.indexNames.contains("by_status")) {
+      // Serves both status-only and admin+status (the UI admin inbox hot path) without scanning
+      // historical completed/cancelled work items.
+      const range = IDBKeyRange.only(status);
+      rows = await reqPromise(workStore.index("by_status").getAll(range));
     } else {
       const all = await reqPromise(workStore.getAll());
       rows = all.filter(

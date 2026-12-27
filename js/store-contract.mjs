@@ -5,7 +5,7 @@
 import { SUPPORTED_IR_VERSION, adaptCanonicalProcessIr, inspectBpmnXml } from "./bpmn-parser.mjs";
 
 export const PRODUCTION_DB_NAME = "bpms_mbt_v1";
-export const DB_SCHEMA_VERSION = 4;
+export const DB_SCHEMA_VERSION = 5;
 export const PRODUCTION_CHANNEL_NAME = "bpms-mbt-sync";
 
 export const SELFTEST_DB_NAME = "bpms_mbt_selftest_v2";
@@ -17,6 +17,7 @@ export const LEGACY_ARCHIVE_FORMAT = "bpms.mbt/legacy-archive@1";
 export const MIGRATION_META_KEY = "migration_v2";
 export const MIGRATION_V3_META_KEY = "migration_v3_receipt_keys";
 export const MIGRATION_V4_META_KEY = "migration_v4_journal_index";
+export const MIGRATION_V5_META_KEY = "migration_v5_workitems_indexes";
 export const DEFINITION_VERSION_SEQ_PREFIX = "def_version_seq::";
 export const QUARANTINE_REASON = "previous-sample-fingerprint-match";
 
@@ -2653,17 +2654,19 @@ class IndexedInstanceChildMap extends Map {
 
 /**
  * Secondary-indexed Map for `MemoryBpmsStore.workItems`.
- * Extends Round 9 `IndexedInstanceChildMap` with `#byRole`, `#byStatus`, and
- * `#byRoleStatus` (`JSON.stringify([role, status])`) buckets, `#indexedMeta`
- * for mutation-safe unindexing, and `#insertSeq` monotonic sequence numbers
- * so equal-`created_at_ms` ties preserve primary `Map` insertion order even
- * after in-place role or status updates.
+ * Extends Round 9 `IndexedInstanceChildMap` with a 2-level `#byRole` map
+ * (`Map<role, Map<status | null, Set<key>>>`), `#byStatus` (`Map<status, Set<key>>`),
+ * and compact `#indexedMeta` tuples (`[role, status, seq]`) so equal-`created_at_ms`
+ * ties preserve primary `Map` insertion order even after in-place role/status updates.
  *
- * Why not rebuild a query cache on reads: write-maintained buckets keep
- * steady-state `(role, status)`, `role`-only, and `status`-only queries at
- * O(matches log matches) with 0 primary Map iterations and 0 wasted clones.
- * Why not encode `(role, status)` with a delimiter like `::`: JSON array keys
- * cannot collide when role or status values contain delimiters.
+ * Why nested `#byRole` + unified `#indexedMeta` (Round 12 B2):
+ * - Eliminates the duplicate `#byRoleStatus` Map, duplicate per-item `Set` membership,
+ *   `JSON.stringify([role, status])` pairKey allocations, and separate `#insertSeq` Map.
+ * - Keeps `(role, status)` at O(1) bucket lookup, `role`-only across the tiny per-role
+ *   status sub-map (including `null` for missing/empty status), and `status`-only /
+ *   `admin+status` at O(1) bucket lookup with 0 primary Map iterations and 0 wasted clones.
+ * - Unchanged `(role, status)` updates (e.g., `claimWorkItem`) take a zero-allocation
+ *   fast path without mutating secondary buckets.
  * Write-through invariant: external callers mutating a stored row must write
  * back via `.set(key, row)` so secondary buckets stay synchronized (runtime
  * `commitPlan` and `importBackup` always clone).
@@ -2671,9 +2674,7 @@ class IndexedInstanceChildMap extends Map {
 class IndexedWorkItemMap extends IndexedInstanceChildMap {
   #byRole = new Map();
   #byStatus = new Map();
-  #byRoleStatus = new Map();
   #indexedMeta = new Map();
-  #insertSeq = new Map();
   #nextSeq = 0;
 
   constructor(entries = undefined) {
@@ -2687,29 +2688,61 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
   }
 
   set(key, value) {
-    if (this.has(key)) {
-      this.#unindexWorkItem(key);
-    } else {
-      this.#insertSeq.set(key, this.#nextSeq++);
-    }
+    const validRow = isPlainObject(value);
+    const nextRole =
+      validRow && typeof value.candidate_role === "string" && value.candidate_role.length > 0
+        ? value.candidate_role
+        : null;
+    const nextStatus =
+      validRow && typeof value.status === "string" && value.status.length > 0 ? value.status : null;
+
+    const prev = this.#indexedMeta.get(key);
     super.set(key, value);
-    this.#indexWorkItem(key, value);
+
+    if (prev === undefined) {
+      this.#indexedMeta.set(key, [nextRole, nextStatus, this.#nextSeq++]);
+      if (nextRole !== null) {
+        this.#addToRoleBucket(nextRole, nextStatus, key);
+      }
+      if (nextStatus !== null) {
+        this.#addToBucket(this.#byStatus, nextStatus, key);
+      }
+      return this;
+    }
+
+    const oldRole = prev[0];
+    const oldStatus = prev[1];
+    if (oldRole === nextRole && oldStatus === nextStatus) {
+      return this;
+    }
+
+    if (oldRole !== null) {
+      this.#removeFromRoleBucket(oldRole, oldStatus, key);
+    }
+    if (oldStatus !== null && oldStatus !== nextStatus) {
+      this.#removeFromBucket(this.#byStatus, oldStatus, key);
+    }
+    if (nextRole !== null) {
+      this.#addToRoleBucket(nextRole, nextStatus, key);
+    }
+    if (nextStatus !== null && oldStatus !== nextStatus) {
+      this.#addToBucket(this.#byStatus, nextStatus, key);
+    }
+    prev[0] = nextRole;
+    prev[1] = nextStatus;
     return this;
   }
 
   delete(key) {
     if (!this.has(key)) return false;
     this.#unindexWorkItem(key);
-    this.#insertSeq.delete(key);
     return super.delete(key);
   }
 
   clear() {
     this.#byRole.clear();
     this.#byStatus.clear();
-    this.#byRoleStatus.clear();
     this.#indexedMeta.clear();
-    this.#insertSeq.clear();
     this.#nextSeq = 0;
     super.clear();
   }
@@ -2720,18 +2753,23 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
     if (keys.length === 0) return 0;
     for (const key of keys) {
       this.#unindexWorkItem(key);
-      this.#insertSeq.delete(key);
     }
     return super.deleteByInstance(instanceId);
   }
 
   getWorkItemIndexStats() {
+    let byRoleStatusBuckets = 0;
+    for (const statusMap of this.#byRole.values()) {
+      for (const st of statusMap.keys()) {
+        if (st !== null) byRoleStatusBuckets += 1;
+      }
+    }
     return {
       byRoleBuckets: this.#byRole.size,
       byStatusBuckets: this.#byStatus.size,
-      byRoleStatusBuckets: this.#byRoleStatus.size,
+      byRoleStatusBuckets,
       indexedCount: this.#indexedMeta.size,
-      insertSeqCount: this.#insertSeq.size,
+      insertSeqCount: this.#indexedMeta.size,
     };
   }
 
@@ -2754,26 +2792,36 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
         .map((w) => structuredClone(w));
     }
 
-    let bucket;
+    const pairs = [];
+    const collectBucket = (bucket) => {
+      if (!bucket || bucket.size === 0) return;
+      for (const key of bucket) {
+        const row = super.get(key);
+        if (!isPlainObject(row)) continue;
+        if (hasRole && row.candidate_role !== role) continue;
+        if (hasStatus && row.status !== status) continue;
+        const meta = this.#indexedMeta.get(key);
+        pairs.push({ row, seq: meta ? meta[2] : 0 });
+      }
+    };
+
     if (hasRole && hasStatus) {
-      bucket = this.#byRoleStatus.get(JSON.stringify([role, status]));
+      collectBucket(this.#byRole.get(role)?.get(status));
     } else if (hasRole) {
-      bucket = this.#byRole.get(role);
+      const statusMap = this.#byRole.get(role);
+      if (statusMap) {
+        for (const bucket of statusMap.values()) {
+          collectBucket(bucket);
+        }
+      }
     } else {
-      bucket = this.#byStatus.get(status);
+      collectBucket(this.#byStatus.get(status));
     }
-    if (!bucket || bucket.size === 0) {
+
+    if (pairs.length === 0) {
       return [];
     }
 
-    const pairs = [];
-    for (const key of bucket) {
-      const row = super.get(key);
-      if (!isPlainObject(row)) continue;
-      if (hasRole && row.candidate_role !== role) continue;
-      if (hasStatus && row.status !== status) continue;
-      pairs.push({ row, seq: this.#insertSeq.get(key) ?? 0 });
-    }
     pairs.sort((a, b) => {
       const diff = (b.row.created_at_ms ?? 0) - (a.row.created_at_ms ?? 0);
       return diff !== 0 && !Number.isNaN(diff) ? diff : a.seq - b.seq;
@@ -2799,28 +2847,22 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
     }
   }
 
-  #indexWorkItem(key, row) {
-    if (!isPlainObject(row)) return;
-    const role =
-      typeof row.candidate_role === "string" && row.candidate_role.length > 0
-        ? row.candidate_role
-        : null;
-    const status =
-      typeof row.status === "string" && row.status.length > 0 ? row.status : null;
-    if (role === null && status === null) return;
+  #addToRoleBucket(role, status, key) {
+    let statusMap = this.#byRole.get(role);
+    if (!statusMap) {
+      statusMap = new Map();
+      this.#byRole.set(role, statusMap);
+    }
+    this.#addToBucket(statusMap, status, key);
+  }
 
-    if (role !== null) {
-      this.#addToBucket(this.#byRole, role, key);
+  #removeFromRoleBucket(role, status, key) {
+    const statusMap = this.#byRole.get(role);
+    if (!statusMap) return;
+    this.#removeFromBucket(statusMap, status, key);
+    if (statusMap.size === 0) {
+      this.#byRole.delete(role);
     }
-    if (status !== null) {
-      this.#addToBucket(this.#byStatus, status, key);
-    }
-    let pairKey = null;
-    if (role !== null && status !== null) {
-      pairKey = JSON.stringify([role, status]);
-      this.#addToBucket(this.#byRoleStatus, pairKey, key);
-    }
-    this.#indexedMeta.set(key, { role, status, pairKey });
   }
 
   #unindexWorkItem(key) {
@@ -2828,14 +2870,11 @@ class IndexedWorkItemMap extends IndexedInstanceChildMap {
     const meta = this.#indexedMeta.get(key);
     if (!meta) return;
     this.#indexedMeta.delete(key);
-    if (meta.role !== null) {
-      this.#removeFromBucket(this.#byRole, meta.role, key);
+    if (meta[0] !== null) {
+      this.#removeFromRoleBucket(meta[0], meta[1], key);
     }
-    if (meta.status !== null) {
-      this.#removeFromBucket(this.#byStatus, meta.status, key);
-    }
-    if (meta.pairKey !== null) {
-      this.#removeFromBucket(this.#byRoleStatus, meta.pairKey, key);
+    if (meta[1] !== null) {
+      this.#removeFromBucket(this.#byStatus, meta[1], key);
     }
   }
 }
