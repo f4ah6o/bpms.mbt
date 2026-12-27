@@ -436,7 +436,7 @@ test("R9 4-path restore matrix (Memory->Memory, Memory->IDB, IDB->Memory, IDB->o
     const dstMI = new IndexedDbBpmsStore({ dbName: dbDst1Name, channelName: `ch_${dbDst1Name}` });
     const dbMI = await dstMI.open();
     assert.equal(dbMI.version, DB_SCHEMA_VERSION);
-    assert.equal(DB_SCHEMA_VERSION, 4);
+    assert.ok(DB_SCHEMA_VERSION >= 4);
     const impMI = await dstMI.importBackup(memBackup);
     assert.equal(impMI.instances, 2);
     assert.equal((await dstMI.listWorkItems()).length, memWorkItems.length);
@@ -477,7 +477,7 @@ test("R9 4-path restore matrix (Memory->Memory, Memory->IDB, IDB->Memory, IDB->o
     assert.equal((await dstII.listWorkItems()).length, memWorkItems.length);
     assert.equal((await dstII.listPendingTimers(Infinity)).length, memTimers.length);
     const v4Meta = await dstII.getMeta(MIGRATION_V4_META_KEY);
-    assert.equal(v4Meta?.schemaVersion, 4);
+    assert.equal(v4Meta?.schemaVersion, DB_SCHEMA_VERSION);
 
     // Duplicate (instance_id, command_id) journal backup must still be rejected
     const dupBundle = structuredClone(idbBackup);

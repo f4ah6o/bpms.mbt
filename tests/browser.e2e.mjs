@@ -109,6 +109,16 @@ async function run() {
     await page.click('#deployedList [data-action="start-instance"]');
     await page.waitForSelector(".work-form");
 
+    // R12 UI role-switch consistency check: patron (1 item) -> library.counter (0) -> admin (1) -> patron (1)
+    assert.equal((await page.locator("#inboxCount").textContent()).trim(), "1");
+    await page.selectOption("#roleSelect", "library.counter");
+    await page.waitForFunction(() => document.getElementById("inboxCount")?.textContent?.trim() === "0");
+    await page.selectOption("#roleSelect", "admin");
+    await page.waitForFunction(() => document.getElementById("inboxCount")?.textContent?.trim() === "1");
+    await page.selectOption("#roleSelect", "patron");
+    await page.waitForSelector(".work-form");
+    assert.equal((await page.locator("#inboxCount").textContent()).trim(), "1");
+
     // 1. patron completes submitReservation
     await page.click('.work-form button[type="submit"]');
     await page.locator(".work-form").waitFor({ state: "detached" });

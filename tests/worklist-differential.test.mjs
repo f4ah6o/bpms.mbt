@@ -3,8 +3,10 @@ import test from "node:test";
 import "fake-indexeddb/auto";
 import {
   BpmsRuntime,
+  DB_SCHEMA_VERSION,
   IndexedDbBpmsStore,
   LIBRARY_BATCH_RESERVATION_XML,
+  MIGRATION_V5_META_KEY,
   MemoryBpmsStore,
 } from "../js/index.mjs";
 
@@ -366,11 +368,11 @@ test("R11 4-path backup restore (Memory/IDB x Memory/IDB) with keep-existing and
   }
 });
 
-test("R11 legacy IndexedDB without by_role_status falls back safely to workItems.getAll()", async () => {
+test("R11/R12 legacy IndexedDB without workItems query indexes falls back safely to workItems.getAll()", async () => {
   const dbName = `r11_legacy_no_idx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  // Manually create a v4 DB whose workItems store lacks by_role_status
+  // Manually create a DB at current DB_SCHEMA_VERSION whose workItems store lacks query indexes
   await new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 4);
+    const req = indexedDB.open(dbName, DB_SCHEMA_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       const ws = db.createObjectStore("workItems", { keyPath: "key" });
@@ -398,11 +400,376 @@ test("R11 legacy IndexedDB without by_role_status falls back safely to workItems
 
   const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
   try {
-    const res = await store.listWorkItems({ role: "patron", status: "open" });
-    assert.equal(res.length, 1);
-    assert.equal(res[0].key, "leg::a1");
+    assert.equal((await store.listWorkItems({ role: "patron", status: "open" })).length, 1);
+    assert.equal((await store.listWorkItems({ role: "patron" })).length, 1);
+    assert.equal((await store.listWorkItems({ status: "open" })).length, 1);
+    assert.equal((await store.listWorkItems({ role: "admin", status: "open" })).length, 1);
   } finally {
     await store.close();
     await deleteDb(dbName);
+  }
+});
+
+test("R12 Q01-Q14 differential query matrix parity across MemoryBpmsStore and IndexedDbBpmsStore (v5)", async () => {
+  const dbName = `r12_q01_q14_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const mem = new MemoryBpmsStore();
+  const idb = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+
+  const fixtureRows = [
+    { key: "k01", instance_id: "i1", activation_id: "a1", candidate_role: "patron", status: "open", created_at_ms: 500 },
+    { key: "k02", instance_id: "i2", activation_id: "a2", candidate_role: "patron", status: "open", created_at_ms: 500 },
+    { key: "k03", instance_id: "i3", activation_id: "a3", candidate_role: "patron", status: "completed", created_at_ms: 400 },
+    { key: "k04", instance_id: "i4", activation_id: "a4", candidate_role: "patron", created_at_ms: 300 }, // missing status
+    { key: "k05", instance_id: "i5", activation_id: "a5", candidate_role: "patron", status: null, created_at_ms: 250 },
+    { key: "k06", instance_id: "i6", activation_id: "a6", candidate_role: "library.counter", status: "open", created_at_ms: 500 },
+    { key: "k07", instance_id: "i7", activation_id: "a7", status: "open", created_at_ms: 200 }, // missing role
+    { key: "k08", instance_id: "i8", activation_id: "a8", candidate_role: null, status: "open", created_at_ms: 150 },
+    { key: "k09", instance_id: "i9", activation_id: "a9", candidate_role: "", status: "open" }, // missing created_at_ms -> 0
+    { key: "k10", instance_id: "i10", activation_id: "a10", candidate_role: "patron", status: "", created_at_ms: 100 },
+  ];
+
+  const qMatrix = [
+    ["Q01", { role: "patron", status: "open" }],
+    ["Q02", { role: "patron", status: "completed" }],
+    ["Q03", { role: "patron", status: null }],
+    ["Q04", { role: null, status: "open" }],
+    ["Q05", { role: null, status: "completed" }],
+    ["Q06", { role: "admin", status: "open" }],
+    ["Q07", { role: "admin", status: null }],
+    ["Q08", { role: null, status: null }],
+    ["Q09", { role: "unknown-role", status: "open" }],
+    ["Q10", { role: "unknown-role", status: null }],
+    ["Q11", { role: "", status: "open" }],
+    ["Q12", { role: "patron", status: "" }],
+    ["Q13", { role: "patron", status: "unknown-status" }],
+    ["Q14", { role: "admin", status: "unknown-status" }],
+  ];
+
+  try {
+    const db = await idb.open();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(["workItems"], "readwrite");
+      for (const r of fixtureRows) {
+        mem.workItems.set(r.key, structuredClone(r));
+        tx.objectStore("workItems").put(structuredClone(r));
+      }
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+
+    for (const [qid, filter] of qMatrix) {
+      const expected = naiveQuery(fixtureRows, filter);
+      const gotMem = await mem.listWorkItems(filter);
+      const gotIdb = await idb.listWorkItems(filter);
+      assert.deepEqual(gotMem, expected, `${qid} Memory mismatch for ${JSON.stringify(filter)}`);
+      assert.deepEqual(gotIdb, expected, `${qid} IDB mismatch for ${JSON.stringify(filter)}`);
+    }
+  } finally {
+    await idb.close();
+    await deleteDb(dbName);
+  }
+});
+
+test("R12 historical IndexedDB schema upgrades (v1/v2/v3/v4 -> v5) and interrupted upgrade recovery", async () => {
+  for (const fromVer of [1, 2, 3, 4]) {
+    const dbName = `r12_upgrade_v${fromVer}_v5_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbName, fromVer);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+        db.createObjectStore("instances", { keyPath: "instance_id" });
+        const ws = db.createObjectStore("workItems", { keyPath: "key" });
+        ws.createIndex("by_instance", "instance_id", { unique: false });
+        ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+        const ts = db.createObjectStore("timers", { keyPath: "key" });
+        ts.createIndex("by_instance", "instance_id", { unique: false });
+        ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+        db.createObjectStore("receipts", { keyPath: "key" });
+        const js = db.createObjectStore("journal", { keyPath: "key" });
+        js.createIndex("by_instance", "instance_id", { unique: false });
+        if (fromVer >= 4) {
+          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+        }
+        if (fromVer >= 2) {
+          db.createObjectStore("meta", { keyPath: "key" });
+          const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+          as.createIndex("by_store", "store", { unique: false });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(["workItems"], "readwrite");
+        tx.objectStore("workItems").put({
+          key: `v${fromVer}::a1`,
+          instance_id: `v${fromVer}`,
+          activation_id: "a1",
+          candidate_role: "patron",
+          status: "open",
+          created_at_ms: 100,
+        });
+        tx.objectStore("workItems").put({
+          key: `v${fromVer}::a2`,
+          instance_id: `v${fromVer}`,
+          activation_id: "a2",
+          candidate_role: "patron",
+          created_at_ms: 50,
+        });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    // Simulate interrupted upgrade on v4 -> v5 first, then retry cleanly
+    if (fromVer === 4) {
+      const abortStore = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}_abort` });
+      abortStore.onBeforeUpgradeCommit = () => {
+        throw new Error("simulated-v5-upgrade-abort");
+      };
+      await assert.rejects(() => abortStore.open(), /simulated-v5-upgrade-abort/);
+      await abortStore.close();
+    }
+
+    const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+    try {
+      const db = await store.open();
+      assert.equal(db.version, DB_SCHEMA_VERSION);
+      const tx = db.transaction(["workItems"], "readonly");
+      const ws = tx.objectStore("workItems");
+      assert.equal(ws.indexNames.contains("by_role_status"), true);
+      assert.equal(ws.indexNames.contains("by_candidate_role"), true);
+      assert.equal(ws.indexNames.contains("by_status"), true);
+
+      const metaV5 = await store.getMeta(MIGRATION_V5_META_KEY);
+      assert.equal(metaV5?.status, "completed");
+      assert.equal(metaV5?.fromVersion, fromVer);
+
+      assert.equal((await store.listWorkItems({ role: "patron" })).length, 2);
+      assert.equal((await store.listWorkItems({ role: "admin", status: "open" })).length, 1);
+    } finally {
+      await store.close();
+      await deleteDb(dbName);
+    }
+  }
+});
+
+test("R12 regression: role-only / status-only ordering parity with naive full scan under NaN, +/-Infinity, status changes, re-indexing, and delete+re-insert", async () => {
+  // Exact minimal counterexample from independent review:
+  // A(r/open, 100), B(r/completed, NaN), C(r/open, 200)
+  // Naive full scan keeps primary Map insertion order [A, B, C] before sorting with
+  // (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0).
+  const minimal = new MemoryBpmsStore();
+  const minRef = new Map();
+  const minRows = [
+    { key: "A", instance_id: "iA", activation_id: "aA", candidate_role: "r", status: "open", created_at_ms: 100 },
+    { key: "B", instance_id: "iB", activation_id: "aB", candidate_role: "r", status: "completed", created_at_ms: Number.NaN },
+    { key: "C", instance_id: "iC", activation_id: "aC", candidate_role: "r", status: "open", created_at_ms: 200 },
+  ];
+  for (const row of minRows) {
+    minimal.workItems.set(row.key, structuredClone(row));
+    minRef.set(row.key, structuredClone(row));
+  }
+  const gotMin = await minimal.listWorkItems({ role: "r" });
+  const expMin = naiveQuery(Array.from(minRef.values()), { role: "r" });
+  assert.deepEqual(
+    gotMin.map((w) => w.key),
+    expMin.map((w) => w.key),
+    `Minimal NaN role-only counterexample diverged: got=${JSON.stringify(gotMin.map((w) => w.key))} expected=${JSON.stringify(expMin.map((w) => w.key))}`,
+  );
+  assert.deepEqual(gotMin, expMin);
+
+  // Extended differential: status changes, role re-indexing, delete+re-insert, and NaN / finite / +/-Infinity / undefined
+  const rng = makeRng(0x5231324e);
+  const store = new MemoryBpmsStore();
+  const ref = new Map();
+  const keys = Array.from({ length: 18 }, (_, i) => `k-${String(i).padStart(2, "0")}`);
+  const roles = ["r", "r2", "patron", "", null];
+  const statuses = ["open", "completed", "cancelled", "", null];
+  const timestamps = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -100, 0, 100, 200, undefined];
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  const queries = [
+    { role: "r" },
+    { role: "r2" },
+    { role: "patron" },
+    { status: "open" },
+    { status: "completed" },
+    { role: "r", status: "open" },
+    { role: "r", status: "completed" },
+    { role: "admin", status: "open" },
+    { role: "admin" },
+    {},
+  ];
+
+  for (let step = 0; step < 200; step++) {
+    const op = rng();
+    const k = pick(keys);
+    if (op < 0.45) {
+      // Insert or full update
+      const ts = pick(timestamps);
+      const row = {
+        key: k,
+        instance_id: `inst-${k}`,
+        activation_id: `act-${k}`,
+        candidate_role: pick(roles),
+        status: pick(statuses),
+        ...(ts !== undefined ? { created_at_ms: ts } : {}),
+      };
+      store.workItems.set(k, structuredClone(row));
+      ref.set(k, structuredClone(row));
+    } else if (op < 0.65 && ref.has(k)) {
+      // In-place status change only (must preserve primary Map insertion seq)
+      const prev = structuredClone(ref.get(k));
+      prev.status = pick(statuses);
+      store.workItems.set(k, structuredClone(prev));
+      ref.set(k, prev);
+    } else if (op < 0.80 && ref.has(k)) {
+      // In-place role re-index (must preserve primary Map insertion seq)
+      const prev = structuredClone(ref.get(k));
+      prev.candidate_role = pick(roles);
+      store.workItems.set(k, structuredClone(prev));
+      ref.set(k, prev);
+    } else if (op < 0.92) {
+      // Delete + immediate re-insert (must advance primary Map insertion seq)
+      store.workItems.delete(k);
+      ref.delete(k);
+      if (rng() < 0.7) {
+        const ts = pick(timestamps);
+        const row = {
+          key: k,
+          instance_id: `inst-${k}`,
+          activation_id: `act-${k}`,
+          candidate_role: pick(roles),
+          status: pick(statuses),
+          ...(ts !== undefined ? { created_at_ms: ts } : {}),
+        };
+        store.workItems.set(k, structuredClone(row));
+        ref.set(k, structuredClone(row));
+      }
+    } else {
+      store.workItems.delete(k);
+      ref.delete(k);
+    }
+
+    const refValues = Array.from(ref.values());
+    for (const q of queries) {
+      const got = await store.listWorkItems(q);
+      const exp = naiveQuery(refValues, q);
+      assert.deepEqual(
+        got,
+        exp,
+        `NaN/Infinity differential mismatch at step ${step} query=${JSON.stringify(q)} gotKeys=${JSON.stringify(got.map((w) => w.key))} expKeys=${JSON.stringify(exp.map((w) => w.key))}`,
+      );
+    }
+  }
+});
+
+test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and upgrades cleanly on close", async () => {
+  const seedV4Db = (name) =>
+    new Promise((resolve, reject) => {
+      const req = indexedDB.open(name, 4);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+        db.createObjectStore("instances", { keyPath: "instance_id" });
+        const ws = db.createObjectStore("workItems", { keyPath: "key" });
+        ws.createIndex("by_instance", "instance_id", { unique: false });
+        ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+        const ts = db.createObjectStore("timers", { keyPath: "key" });
+        ts.createIndex("by_instance", "instance_id", { unique: false });
+        ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+        db.createObjectStore("receipts", { keyPath: "key" });
+        const js = db.createObjectStore("journal", { keyPath: "key" });
+        js.createIndex("by_instance", "instance_id", { unique: false });
+        js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+        db.createObjectStore("meta", { keyPath: "key" });
+        const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+        as.createIndex("by_store", "store", { unique: false });
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(["workItems"], "readwrite");
+        tx.objectStore("workItems").put({
+          key: "held-v4::a1",
+          instance_id: "held-v4",
+          activation_id: "a1",
+          candidate_role: "patron",
+          status: "open",
+          created_at_ms: 500,
+        });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+  // Phase 1: Hold a v4 connection open without closing on versionchange -> open() must fail closed with db-blocked
+  const dbNameBlocked = `r12_v4_held_blocked_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await seedV4Db(dbNameBlocked);
+  let versionChangeEvent = null;
+  const holderDb = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbNameBlocked, 4);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  holderDb.onversionchange = (ev) => {
+    versionChangeEvent = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+    // Intentionally keep holderDb open to verify db-blocked behavior
+  };
+
+  const blockedStore = new IndexedDbBpmsStore({ dbName: dbNameBlocked, channelName: `ch_${dbNameBlocked}` });
+  try {
+    await assert.rejects(
+      () => blockedStore.open(),
+      (err) => err?.code === "db-blocked",
+      "Expected db-blocked when v4 connection stays open across versionchange",
+    );
+    assert.deepEqual(versionChangeEvent, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
+  } finally {
+    holderDb.close();
+    await blockedStore.close();
+    await deleteDb(dbNameBlocked);
+  }
+
+  // Phase 2: Cooperative v4 holder that closes immediately in onversionchange -> upgrades cleanly to v5
+  const dbNameCoop = `r12_v4_held_coop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await seedV4Db(dbNameCoop);
+  let coopVersionChange = null;
+  const coopHolder = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbNameCoop, 4);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  coopHolder.onversionchange = (ev) => {
+    coopVersionChange = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+    coopHolder.close();
+  };
+
+  const store = new IndexedDbBpmsStore({ dbName: dbNameCoop, channelName: `ch_${dbNameCoop}` });
+  try {
+    const db = await store.open();
+    assert.equal(db.version, DB_SCHEMA_VERSION);
+    assert.deepEqual(coopVersionChange, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
+
+    const metaV5 = await store.getMeta(MIGRATION_V5_META_KEY);
+    assert.equal(metaV5?.status, "completed");
+    assert.equal(metaV5?.fromVersion, 4);
+    const rows = await store.listWorkItems({ role: "patron" });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].key, "held-v4::a1");
+  } finally {
+    try {
+      coopHolder.close();
+    } catch {
+      // Ignore already closed
+    }
+    await store.close();
+    await deleteDb(dbNameCoop);
   }
 });
