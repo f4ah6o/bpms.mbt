@@ -668,52 +668,53 @@ test("R12 regression: role-only / status-only ordering parity with naive full sc
 });
 
 test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and upgrades cleanly on close", async () => {
-  const dbName = `r12_v4_held_blocked_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  // Seed a v4 database
-  await new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 4);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
-      db.createObjectStore("instances", { keyPath: "instance_id" });
-      const ws = db.createObjectStore("workItems", { keyPath: "key" });
-      ws.createIndex("by_instance", "instance_id", { unique: false });
-      ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
-      const ts = db.createObjectStore("timers", { keyPath: "key" });
-      ts.createIndex("by_instance", "instance_id", { unique: false });
-      ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
-      db.createObjectStore("receipts", { keyPath: "key" });
-      const js = db.createObjectStore("journal", { keyPath: "key" });
-      js.createIndex("by_instance", "instance_id", { unique: false });
-      js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
-      db.createObjectStore("meta", { keyPath: "key" });
-      const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
-      as.createIndex("by_store", "store", { unique: false });
-    };
-    req.onsuccess = () => {
-      const db = req.result;
-      const tx = db.transaction(["workItems"], "readwrite");
-      tx.objectStore("workItems").put({
-        key: "held-v4::a1",
-        instance_id: "held-v4",
-        activation_id: "a1",
-        candidate_role: "patron",
-        status: "open",
-        created_at_ms: 500,
-      });
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
+  const seedV4Db = (name) =>
+    new Promise((resolve, reject) => {
+      const req = indexedDB.open(name, 4);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+        db.createObjectStore("instances", { keyPath: "instance_id" });
+        const ws = db.createObjectStore("workItems", { keyPath: "key" });
+        ws.createIndex("by_instance", "instance_id", { unique: false });
+        ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+        const ts = db.createObjectStore("timers", { keyPath: "key" });
+        ts.createIndex("by_instance", "instance_id", { unique: false });
+        ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+        db.createObjectStore("receipts", { keyPath: "key" });
+        const js = db.createObjectStore("journal", { keyPath: "key" });
+        js.createIndex("by_instance", "instance_id", { unique: false });
+        js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+        db.createObjectStore("meta", { keyPath: "key" });
+        const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+        as.createIndex("by_store", "store", { unique: false });
       };
-      tx.onerror = () => reject(tx.error);
-    };
-    req.onerror = () => reject(req.error);
-  });
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(["workItems"], "readwrite");
+        tx.objectStore("workItems").put({
+          key: "held-v4::a1",
+          instance_id: "held-v4",
+          activation_id: "a1",
+          candidate_role: "patron",
+          status: "open",
+          created_at_ms: 500,
+        });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
 
   // Phase 1: Hold a v4 connection open without closing on versionchange -> open() must fail closed with db-blocked
+  const dbNameBlocked = `r12_v4_held_blocked_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await seedV4Db(dbNameBlocked);
   let versionChangeEvent = null;
   const holderDb = await new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 4);
+    const req = indexedDB.open(dbNameBlocked, 4);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -722,7 +723,7 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
     // Intentionally keep holderDb open to verify db-blocked behavior
   };
 
-  const blockedStore = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}_blocked` });
+  const blockedStore = new IndexedDbBpmsStore({ dbName: dbNameBlocked, channelName: `ch_${dbNameBlocked}` });
   try {
     await assert.rejects(
       () => blockedStore.open(),
@@ -731,14 +732,17 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
     );
     assert.deepEqual(versionChangeEvent, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
   } finally {
-    await blockedStore.close();
     holderDb.close();
+    await blockedStore.close();
+    await deleteDb(dbNameBlocked);
   }
 
   // Phase 2: Cooperative v4 holder that closes immediately in onversionchange -> upgrades cleanly to v5
+  const dbNameCoop = `r12_v4_held_coop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await seedV4Db(dbNameCoop);
   let coopVersionChange = null;
   const coopHolder = await new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 4);
+    const req = indexedDB.open(dbNameCoop, 4);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -747,7 +751,7 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
     coopHolder.close();
   };
 
-  const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
+  const store = new IndexedDbBpmsStore({ dbName: dbNameCoop, channelName: `ch_${dbNameCoop}` });
   try {
     const db = await store.open();
     assert.equal(db.version, DB_SCHEMA_VERSION);
@@ -766,6 +770,6 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
       // Ignore already closed
     }
     await store.close();
-    await deleteDb(dbName);
+    await deleteDb(dbNameCoop);
   }
 });

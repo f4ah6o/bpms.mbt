@@ -1580,68 +1580,75 @@ async function runMultiTabRaceTest(repoUrl) {
     );
 
     // Real Chromium 2-tab v4 held connection blocked / versionchange -> v5 upgrade check
-    const r12HeldDb = `${dbName}_r12_2tab_v4_held`;
-    await tabA.evaluate(async (heldDbName) => {
-      await new Promise((resolve, reject) => {
-        const req = indexedDB.open(heldDbName, 4);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
-          db.createObjectStore("instances", { keyPath: "instance_id" });
-          const ws = db.createObjectStore("workItems", { keyPath: "key" });
-          ws.createIndex("by_instance", "instance_id", { unique: false });
-          ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
-          const ts = db.createObjectStore("timers", { keyPath: "key" });
-          ts.createIndex("by_instance", "instance_id", { unique: false });
-          ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
-          db.createObjectStore("receipts", { keyPath: "key" });
-          const js = db.createObjectStore("journal", { keyPath: "key" });
-          js.createIndex("by_instance", "instance_id", { unique: false });
-          js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
-          db.createObjectStore("meta", { keyPath: "key" });
-          const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
-          as.createIndex("by_store", "store", { unique: false });
-        };
-        req.onsuccess = () => {
-          const db = req.result;
-          const tx = db.transaction(["workItems"], "readwrite");
-          tx.objectStore("workItems").put({
-            key: "2tab-v4::a1",
-            instance_id: "2tab-v4",
-            activation_id: "a1",
-            candidate_role: "patron",
-            status: "open",
-            created_at_ms: 999,
+    const r12HeldBlockedDb = `${dbName}_r12_2tab_v4_blocked`;
+    const r12HeldCoopDb = `${dbName}_r12_2tab_v4_coop`;
+    await tabA.evaluate(
+      async ({ blockedDbName, coopDbName }) => {
+        const seedV4 = (name) =>
+          new Promise((resolve, reject) => {
+            const req = indexedDB.open(name, 4);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              db.createObjectStore("definitions", { keyPath: "definitionVersionId" });
+              db.createObjectStore("instances", { keyPath: "instance_id" });
+              const ws = db.createObjectStore("workItems", { keyPath: "key" });
+              ws.createIndex("by_instance", "instance_id", { unique: false });
+              ws.createIndex("by_role_status", ["candidate_role", "status"], { unique: false });
+              const ts = db.createObjectStore("timers", { keyPath: "key" });
+              ts.createIndex("by_instance", "instance_id", { unique: false });
+              ts.createIndex("by_status_due", ["status", "due_at_ms"], { unique: false });
+              db.createObjectStore("receipts", { keyPath: "key" });
+              const js = db.createObjectStore("journal", { keyPath: "key" });
+              js.createIndex("by_instance", "instance_id", { unique: false });
+              js.createIndex("by_instance_command", ["instance_id", "command_id"], { unique: false });
+              db.createObjectStore("meta", { keyPath: "key" });
+              const as = db.createObjectStore("archivedLegacy", { keyPath: "key" });
+              as.createIndex("by_store", "store", { unique: false });
+            };
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction(["workItems"], "readwrite");
+              tx.objectStore("workItems").put({
+                key: "2tab-v4::a1",
+                instance_id: "2tab-v4",
+                activation_id: "a1",
+                candidate_role: "patron",
+                status: "open",
+                created_at_ms: 999,
+              });
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+            };
+            req.onerror = () => reject(req.error);
           });
-          tx.oncomplete = () => {
-            db.close();
-            resolve();
-          };
-          tx.onerror = () => reject(tx.error);
-        };
-        req.onerror = () => reject(req.error);
-      });
 
-      // Phase 1: Open v4 connection in Tab A and keep it open across versionchange -> Tab B gets db-blocked
-      const holder = await new Promise((resolve, reject) => {
-        const req = indexedDB.open(heldDbName, 4);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      window.__r12V4Holder = holder;
-      window.__r12V4HolderBlockedVc = new Promise((resolve) => {
-        holder.onversionchange = (ev) => {
-          resolve({ oldVersion: ev.oldVersion, newVersion: ev.newVersion });
-          // Intentionally keep open to trigger db-blocked in Tab B
-        };
-      });
-    }, r12HeldDb);
+        await seedV4(blockedDbName);
+        await seedV4(coopDbName);
+
+        // Phase 1: Open v4 connection in Tab A and keep it open across versionchange -> Tab B gets db-blocked
+        const holder = await new Promise((resolve, reject) => {
+          const req = indexedDB.open(blockedDbName, 4);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        window.__r12V4Holder = holder;
+        window.__r12V4HolderBlockedVc = new Promise((resolve) => {
+          holder.onversionchange = (ev) => {
+            resolve({ oldVersion: ev.oldVersion, newVersion: ev.newVersion });
+          };
+        });
+      },
+      { blockedDbName: r12HeldBlockedDb, coopDbName: r12HeldCoopDb },
+    );
 
     const [tabBBlocked, tabABlockedVc] = await Promise.all([
       tabB.evaluate(async (heldDbName) => {
         const store = new window.__bpms.IndexedDbBpmsStore({
           dbName: heldDbName,
-          channelName: `ch_${heldDbName}_blocked`,
+          channelName: `ch_${heldDbName}`,
         });
         try {
           await store.open();
@@ -1651,15 +1658,15 @@ async function runMultiTabRaceTest(repoUrl) {
         } finally {
           await store.close();
         }
-      }, r12HeldDb),
+      }, r12HeldBlockedDb),
       tabA.evaluate(() => window.__r12V4HolderBlockedVc),
     ]);
 
-    // Close Tab A's blocking v4 connection, then test cooperative versionchange close in Tab A + v5 upgrade in Tab B
-    await tabA.evaluate(async (heldDbName) => {
+    // Phase 2: Cooperative versionchange close in Tab A on fresh v4 DB + v5 upgrade in Tab B
+    await tabA.evaluate(async (coopDbName) => {
       try { window.__r12V4Holder?.close(); } catch { /* ignore */ }
       const coop = await new Promise((resolve, reject) => {
-        const req = indexedDB.open(heldDbName, 4);
+        const req = indexedDB.open(coopDbName, 4);
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -1670,13 +1677,13 @@ async function runMultiTabRaceTest(repoUrl) {
           resolve(info);
         };
       });
-    }, r12HeldDb);
+    }, r12HeldCoopDb);
 
     const [tabBUpgrade, tabACoopVc] = await Promise.all([
-      tabB.evaluate(async (heldDbName) => {
+      tabB.evaluate(async (coopDbName) => {
         const store = new window.__bpms.IndexedDbBpmsStore({
-          dbName: heldDbName,
-          channelName: `ch_${heldDbName}`,
+          dbName: coopDbName,
+          channelName: `ch_${coopDbName}`,
         });
         try {
           const db = await store.open();
@@ -1690,13 +1697,17 @@ async function runMultiTabRaceTest(repoUrl) {
         } finally {
           await store.close();
         }
-      }, r12HeldDb),
+      }, r12HeldCoopDb),
       tabA.evaluate(() => window.__r12V4CoopDone),
     ]);
 
-    await tabA.evaluate((name) => {
-      try { indexedDB.deleteDatabase(name); } catch { /* ignore */ }
-    }, r12HeldDb);
+    await tabA.evaluate(
+      ({ a, b }) => {
+        try { indexedDB.deleteDatabase(a); } catch { /* ignore */ }
+        try { indexedDB.deleteDatabase(b); } catch { /* ignore */ }
+      },
+      { a: r12HeldBlockedDb, b: r12HeldCoopDb },
+    );
 
     assert.equal(r12BrowserCheck.schemaVersion, 5);
     assert.equal(r12BrowserCheck.b1Metrics.roleOnly.storeGetAllCalls, 1);
