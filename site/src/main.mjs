@@ -12,6 +12,7 @@ import {
   SELFTEST_DB_NAME,
 } from "../../js/index.mjs";
 import { LibraryPixelSim, buildLibrarySimScene } from "./library-sim.mjs";
+import { createWorklistRefreshController, matchesWorklistView } from "./worklist-view.mjs";
 
 const state = {
   activeTab: "definitions",
@@ -270,7 +271,9 @@ function renderWorkFormFields(formSpec, item, instanceVars) {
 }
 
 function renderWorkItems() {
-  const openItems = state.workItems.filter((w) => w.status === "open");
+  const openItems = (Array.isArray(state.workItems) ? state.workItems : []).filter((w) =>
+    matchesWorklistView(w, { role: state.currentRole, status: "open" }),
+  );
   el("inboxCount").textContent = String(openItems.length);
   const roleEntry = ROLE_CATALOG.find((r) => r.id === state.currentRole);
   el("inboxRoleHint").textContent = `表示中ロール: ${roleEntry ? roleEntry.label : state.currentRole}`;
@@ -588,6 +591,8 @@ function initLibrarySim() {
       if (ROLE_CATALOG.some((r) => r.id === actor.role)) {
         state.currentRole = actor.role;
         el("roleSelect").value = actor.role;
+        state.workItems = [];
+        renderWorkItems();
       }
       await refreshAll();
       setActiveTab("inbox");
@@ -772,24 +777,41 @@ async function startAutoDemo() {
   }
 }
 
+const refreshController = createWorklistRefreshController({
+  getRole: () => state.currentRole,
+  fetchSnapshot: async ({ role, status }) => {
+    const [definitions, instances, workItems, archivedSummary] = await Promise.all([
+      store.listDefinitions(),
+      store.listInstances(),
+      store.listWorkItems({ role, status }),
+      store.getArchivedSummary(),
+    ]);
+    return { definitions, instances, workItems, archivedSummary };
+  },
+  onCommit: ({ definitions, instances, workItems, archivedSummary }) => {
+    state.definitions = definitions;
+    state.instances = instances;
+    state.workItems = workItems;
+    state.archivedSummary = archivedSummary;
+
+    renderArchiveBanner();
+    renderDeployedDefinitions();
+    renderWorkItems();
+    renderInstances();
+    updateLibrarySim();
+  },
+  onClearWorkItems: () => {
+    state.workItems = [];
+    renderWorkItems();
+  },
+  onError: (err) => {
+    showStatus(`作業一覧の更新に失敗しました: ${err?.message ?? err}`, { isError: true });
+  },
+});
+
 async function refreshAll() {
   if (!store) return;
-  const [definitions, instances, workItems, archivedSummary] = await Promise.all([
-    store.listDefinitions(),
-    store.listInstances(),
-    store.listWorkItems({ role: state.currentRole, status: "open" }),
-    store.getArchivedSummary(),
-  ]);
-  state.definitions = definitions;
-  state.instances = instances;
-  state.workItems = workItems;
-  state.archivedSummary = archivedSummary;
-
-  renderArchiveBanner();
-  renderDeployedDefinitions();
-  renderWorkItems();
-  renderInstances();
-  updateLibrarySim();
+  return refreshController.refresh();
 }
 
 function setActiveTab(tabName) {
@@ -1120,6 +1142,8 @@ function closeRestoreModal() {
 function bindEvents() {
   el("roleSelect").addEventListener("change", async (ev) => {
     state.currentRole = ev.target.value;
+    state.workItems = [];
+    renderWorkItems();
     await refreshAll();
   });
 
