@@ -556,3 +556,113 @@ test("R12 historical IndexedDB schema upgrades (v1/v2/v3/v4 -> v5) and interrupt
     }
   }
 });
+
+test("R12 regression: role-only / status-only ordering parity with naive full scan under NaN, +/-Infinity, status changes, re-indexing, and delete+re-insert", async () => {
+  // Exact minimal counterexample from independent review:
+  // A(r/open, 100), B(r/completed, NaN), C(r/open, 200)
+  // Naive full scan keeps primary Map insertion order [A, B, C] before sorting with
+  // (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0).
+  const minimal = new MemoryBpmsStore();
+  const minRef = new Map();
+  const minRows = [
+    { key: "A", instance_id: "iA", activation_id: "aA", candidate_role: "r", status: "open", created_at_ms: 100 },
+    { key: "B", instance_id: "iB", activation_id: "aB", candidate_role: "r", status: "completed", created_at_ms: Number.NaN },
+    { key: "C", instance_id: "iC", activation_id: "aC", candidate_role: "r", status: "open", created_at_ms: 200 },
+  ];
+  for (const row of minRows) {
+    minimal.workItems.set(row.key, structuredClone(row));
+    minRef.set(row.key, structuredClone(row));
+  }
+  const gotMin = await minimal.listWorkItems({ role: "r" });
+  const expMin = naiveQuery(Array.from(minRef.values()), { role: "r" });
+  assert.deepEqual(
+    gotMin.map((w) => w.key),
+    expMin.map((w) => w.key),
+    `Minimal NaN role-only counterexample diverged: got=${JSON.stringify(gotMin.map((w) => w.key))} expected=${JSON.stringify(expMin.map((w) => w.key))}`,
+  );
+  assert.deepEqual(gotMin, expMin);
+
+  // Extended differential: status changes, role re-indexing, delete+re-insert, and NaN / finite / +/-Infinity / undefined
+  const rng = makeRng(0x5231324e);
+  const store = new MemoryBpmsStore();
+  const ref = new Map();
+  const keys = Array.from({ length: 18 }, (_, i) => `k-${String(i).padStart(2, "0")}`);
+  const roles = ["r", "r2", "patron", "", null];
+  const statuses = ["open", "completed", "cancelled", "", null];
+  const timestamps = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -100, 0, 100, 200, undefined];
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  const queries = [
+    { role: "r" },
+    { role: "r2" },
+    { role: "patron" },
+    { status: "open" },
+    { status: "completed" },
+    { role: "r", status: "open" },
+    { role: "r", status: "completed" },
+    { role: "admin", status: "open" },
+    { role: "admin" },
+    {},
+  ];
+
+  for (let step = 0; step < 200; step++) {
+    const op = rng();
+    const k = pick(keys);
+    if (op < 0.45) {
+      // Insert or full update
+      const ts = pick(timestamps);
+      const row = {
+        key: k,
+        instance_id: `inst-${k}`,
+        activation_id: `act-${k}`,
+        candidate_role: pick(roles),
+        status: pick(statuses),
+        ...(ts !== undefined ? { created_at_ms: ts } : {}),
+      };
+      store.workItems.set(k, structuredClone(row));
+      ref.set(k, structuredClone(row));
+    } else if (op < 0.65 && ref.has(k)) {
+      // In-place status change only (must preserve primary Map insertion seq)
+      const prev = structuredClone(ref.get(k));
+      prev.status = pick(statuses);
+      store.workItems.set(k, structuredClone(prev));
+      ref.set(k, prev);
+    } else if (op < 0.80 && ref.has(k)) {
+      // In-place role re-index (must preserve primary Map insertion seq)
+      const prev = structuredClone(ref.get(k));
+      prev.candidate_role = pick(roles);
+      store.workItems.set(k, structuredClone(prev));
+      ref.set(k, prev);
+    } else if (op < 0.92) {
+      // Delete + immediate re-insert (must advance primary Map insertion seq)
+      store.workItems.delete(k);
+      ref.delete(k);
+      if (rng() < 0.7) {
+        const ts = pick(timestamps);
+        const row = {
+          key: k,
+          instance_id: `inst-${k}`,
+          activation_id: `act-${k}`,
+          candidate_role: pick(roles),
+          status: pick(statuses),
+          ...(ts !== undefined ? { created_at_ms: ts } : {}),
+        };
+        store.workItems.set(k, structuredClone(row));
+        ref.set(k, structuredClone(row));
+      }
+    } else {
+      store.workItems.delete(k);
+      ref.delete(k);
+    }
+
+    const refValues = Array.from(ref.values());
+    for (const q of queries) {
+      const got = await store.listWorkItems(q);
+      const exp = naiveQuery(refValues, q);
+      assert.deepEqual(
+        got,
+        exp,
+        `NaN/Infinity differential mismatch at step ${step} query=${JSON.stringify(q)} gotKeys=${JSON.stringify(got.map((w) => w.key))} expKeys=${JSON.stringify(exp.map((w) => w.key))}`,
+      );
+    }
+  }
+});
