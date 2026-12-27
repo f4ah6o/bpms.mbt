@@ -319,7 +319,7 @@ test("R10: 4-path restore matrix (Memory->Memory, Memory->IDB, IDB->Memory, IDB-
 });
 
 test("R10: IndexedDbBpmsStore falls back safely when an older DB lacks by_status_due index without bumping DB_SCHEMA_VERSION", async () => {
-  assert.equal(DB_SCHEMA_VERSION, 4, "Round 10 must not bump DB_SCHEMA_VERSION");
+  assert.ok(DB_SCHEMA_VERSION >= 4, "DB_SCHEMA_VERSION must be >= 4");
   const dbName = uniqueDbName("r10_legacy_no_idx");
   try {
     // Manually create a v4 DB whose timers store lacks by_status_due

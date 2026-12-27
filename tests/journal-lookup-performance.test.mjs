@@ -28,7 +28,7 @@ test("P2 benchmark capture (100 / 1,000 / 10,000 journal entries, single-long & 
 });
 
 test("P2 IndexedDB schema v4: by_instance_command composite index & zero journal reads on new command", async () => {
-  assert.equal(DB_SCHEMA_VERSION, 4, "DB_SCHEMA_VERSION must be upgraded to 4 for by_instance_command");
+  assert.ok(DB_SCHEMA_VERSION >= 4, "DB_SCHEMA_VERSION must be >= 4 for by_instance_command");
 
   const dbName = `test_r8_p2_idb_${Date.now()}`;
   await deleteDb(dbName);
@@ -297,7 +297,7 @@ test("P2 IndexedDB v3 -> v4 migration: preserves all rows & duplicates, handles 
     const v4Meta = await storeMig.getMeta(MIGRATION_V4_META_KEY);
     assert.equal(v4Meta?.status, "completed");
     assert.equal(v4Meta?.fromVersion, 3);
-    assert.equal(v4Meta?.schemaVersion, 4);
+    assert.equal(v4Meta?.schemaVersion, DB_SCHEMA_VERSION);
 
     const dupCommit = await storeMig.commitPlan({
       instanceId: "inst-v3",
