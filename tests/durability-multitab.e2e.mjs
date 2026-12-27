@@ -1622,59 +1622,76 @@ async function runMultiTabRaceTest(repoUrl) {
         req.onerror = () => reject(req.error);
       });
 
-      // Open v4 connection in Tab A and hold it open until 150ms after versionchange
+      // Phase 1: Open v4 connection in Tab A and keep it open across versionchange -> Tab B gets db-blocked
       const holder = await new Promise((resolve, reject) => {
         const req = indexedDB.open(heldDbName, 4);
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
-      window.__r12V4HolderDone = new Promise((resolve) => {
+      window.__r12V4Holder = holder;
+      window.__r12V4HolderBlockedVc = new Promise((resolve) => {
         holder.onversionchange = (ev) => {
-          const info = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
-          setTimeout(() => {
-            holder.close();
-            resolve(info);
-          }, 150);
+          resolve({ oldVersion: ev.oldVersion, newVersion: ev.newVersion });
+          // Intentionally keep open to trigger db-blocked in Tab B
         };
       });
     }, r12HeldDb);
 
-    const [tabBUpgrade, tabAVersionChange] = await Promise.all([
+    const [tabBBlocked, tabABlockedVc] = await Promise.all([
       tabB.evaluate(async (heldDbName) => {
-        const origOpen = indexedDB.open.bind(indexedDB);
-        let blockedCount = 0;
-        indexedDB.open = (name, version) => {
-          const req = version !== undefined ? origOpen(name, version) : origOpen(name);
-          if (name === heldDbName && version === window.__bpms.DB_SCHEMA_VERSION) {
-            req.addEventListener("blocked", () => {
-              blockedCount += 1;
-            });
-          }
-          return req;
+        const store = new window.__bpms.IndexedDbBpmsStore({
+          dbName: heldDbName,
+          channelName: `ch_${heldDbName}_blocked`,
+        });
+        try {
+          await store.open();
+          return { blockedCode: null };
+        } catch (err) {
+          return { blockedCode: err?.code ?? "unknown" };
+        } finally {
+          await store.close();
+        }
+      }, r12HeldDb),
+      tabA.evaluate(() => window.__r12V4HolderBlockedVc),
+    ]);
+
+    // Close Tab A's blocking v4 connection, then test cooperative versionchange close in Tab A + v5 upgrade in Tab B
+    await tabA.evaluate(async (heldDbName) => {
+      try { window.__r12V4Holder?.close(); } catch { /* ignore */ }
+      const coop = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(heldDbName, 4);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      window.__r12V4CoopDone = new Promise((resolve) => {
+        coop.onversionchange = (ev) => {
+          const info = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+          coop.close();
+          resolve(info);
         };
+      });
+    }, r12HeldDb);
+
+    const [tabBUpgrade, tabACoopVc] = await Promise.all([
+      tabB.evaluate(async (heldDbName) => {
         const store = new window.__bpms.IndexedDbBpmsStore({
           dbName: heldDbName,
           channelName: `ch_${heldDbName}`,
         });
         try {
-          const t0 = performance.now();
           const db = await store.open();
-          const elapsedMs = Math.round((performance.now() - t0) * 1000) / 1000;
           const metaV5 = await store.getMeta(window.__bpms.MIGRATION_V5_META_KEY);
           const rows = await store.listWorkItems({ role: "patron" });
           return {
             version: db.version,
-            blockedCount,
-            elapsedMs,
             metaV5Status: metaV5?.status ?? null,
             roleRows: rows.length,
           };
         } finally {
-          indexedDB.open = origOpen;
           await store.close();
         }
       }, r12HeldDb),
-      tabA.evaluate(() => window.__r12V4HolderDone),
+      tabA.evaluate(() => window.__r12V4CoopDone),
     ]);
 
     await tabA.evaluate((name) => {
@@ -1706,12 +1723,19 @@ async function runMultiTabRaceTest(repoUrl) {
     assert.equal(r12BrowserCheck.upgradeInfo.metaV5Status, "completed");
     assert.equal(r12BrowserCheck.upgradeInfo.roleRows, 5);
     assert.equal(r12BrowserCheck.upgradeInfo.adminRows, 8);
-    assert.deepEqual(tabAVersionChange, { oldVersion: 4, newVersion: 5 });
+    assert.equal(tabBBlocked.blockedCode, "db-blocked");
+    assert.deepEqual(tabABlockedVc, { oldVersion: 4, newVersion: 5 });
+    assert.deepEqual(tabACoopVc, { oldVersion: 4, newVersion: 5 });
     assert.equal(tabBUpgrade.version, 5);
     assert.equal(tabBUpgrade.metaV5Status, "completed");
     assert.equal(tabBUpgrade.roleRows, 1);
-    assert.ok(tabBUpgrade.elapsedMs >= 100, `Expected 2-tab v4->v5 upgrade to wait for held tabA close, got ${tabBUpgrade.elapsedMs}ms`);
-    console.log("R12_BROWSER_IDB_JSON=" + JSON.stringify({ ...r12BrowserCheck, twoTabHeldUpgrade: { tabAVersionChange, tabBUpgrade } }));
+    console.log(
+      "R12_BROWSER_IDB_JSON=" +
+        JSON.stringify({
+          ...r12BrowserCheck,
+          twoTabHeldUpgrade: { tabBBlocked, tabABlockedVc, tabACoopVc, tabBUpgrade },
+        }),
+    );
 
     // Close entire browser and reopen to verify durable state + contiguous journal revisions
     await context.close();

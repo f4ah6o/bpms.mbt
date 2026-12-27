@@ -710,9 +710,8 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
     req.onerror = () => reject(req.error);
   });
 
-  // Hold a v4 connection open and delay close until after versionchange/blocked fires
+  // Phase 1: Hold a v4 connection open without closing on versionchange -> open() must fail closed with db-blocked
   let versionChangeEvent = null;
-  let blockedCount = 0;
   const holderDb = await new Promise((resolve, reject) => {
     const req = indexedDB.open(dbName, 4);
     req.onsuccess = () => resolve(req.result);
@@ -720,31 +719,39 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
   });
   holderDb.onversionchange = (ev) => {
     versionChangeEvent = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
-    setTimeout(() => {
-      holderDb.close();
-    }, 40);
+    // Intentionally keep holderDb open to verify db-blocked behavior
   };
 
-  const origOpen = indexedDB.open.bind(indexedDB);
-  indexedDB.open = (name, version) => {
-    const req = version !== undefined ? origOpen(name, version) : origOpen(name);
-    if (name === dbName && version === DB_SCHEMA_VERSION) {
-      req.addEventListener("blocked", () => {
-        blockedCount += 1;
-      });
-    }
-    return req;
+  const blockedStore = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}_blocked` });
+  try {
+    await assert.rejects(
+      () => blockedStore.open(),
+      (err) => err?.code === "db-blocked",
+      "Expected db-blocked when v4 connection stays open across versionchange",
+    );
+    assert.deepEqual(versionChangeEvent, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
+  } finally {
+    await blockedStore.close();
+    holderDb.close();
+  }
+
+  // Phase 2: Cooperative v4 holder that closes immediately in onversionchange -> upgrades cleanly to v5
+  let coopVersionChange = null;
+  const coopHolder = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 4);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  coopHolder.onversionchange = (ev) => {
+    coopVersionChange = { oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+    coopHolder.close();
   };
 
   const store = new IndexedDbBpmsStore({ dbName, channelName: `ch_${dbName}` });
   try {
-    const t0 = performance.now();
     const db = await store.open();
-    const elapsedMs = performance.now() - t0;
     assert.equal(db.version, DB_SCHEMA_VERSION);
-    assert.deepEqual(versionChangeEvent, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
-    assert.ok(blockedCount >= 1, `Expected blocked event while v4 connection held open, got ${blockedCount}`);
-    assert.ok(elapsedMs >= 30, `Expected upgrade to wait for held v4 close, elapsedMs=${elapsedMs}`);
+    assert.deepEqual(coopVersionChange, { oldVersion: 4, newVersion: DB_SCHEMA_VERSION });
 
     const metaV5 = await store.getMeta(MIGRATION_V5_META_KEY);
     assert.equal(metaV5?.status, "completed");
@@ -753,9 +760,8 @@ test("R12 IndexedDB v4 -> v5 held connection triggers versionchange/blocked and 
     assert.equal(rows.length, 1);
     assert.equal(rows[0].key, "held-v4::a1");
   } finally {
-    indexedDB.open = origOpen;
     try {
-      holderDb.close();
+      coopHolder.close();
     } catch {
       // Ignore already closed
     }
