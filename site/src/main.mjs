@@ -12,7 +12,7 @@ import {
   SELFTEST_DB_NAME,
 } from "../../js/index.mjs";
 import { LibraryPixelSim, buildLibrarySimScene } from "./library-sim.mjs";
-import { createWorklistRefreshController, matchesWorklistView } from "./worklist-view.mjs";
+import { createWorklistRefreshController, matchesWorklistView, paginateWorklist } from "./worklist-view.mjs";
 
 const state = {
   activeTab: "definitions",
@@ -24,6 +24,8 @@ const state = {
   definitions: [],
   instances: [],
   workItems: [],
+  worklistPage: 0,
+  worklistFocus: null,
   archivedSummary: null,
   pendingRestoreBundle: null,
   initialized: false,
@@ -278,6 +280,15 @@ function renderWorkItems() {
   const roleEntry = ROLE_CATALOG.find((r) => r.id === state.currentRole);
   el("inboxRoleHint").textContent = `表示中ロール: ${roleEntry ? roleEntry.label : state.currentRole}`;
 
+  const page = paginateWorklist(openItems, state.worklistPage, state.worklistFocus);
+  state.worklistPage = page.page;
+  el("worklistPager").hidden = page.pageCount <= 1;
+  el("worklistPrev").disabled = page.page === 0;
+  el("worklistNext").disabled = page.page === page.pageCount - 1;
+  el("worklistRange").textContent = page.total === 0
+    ? "0件"
+    : `${page.start + 1}–${page.end} / ${page.total}件`;
+
   const container = el("workItemList");
   if (openItems.length === 0) {
     container.innerHTML = `<p class="empty-state">現在のロール（<code>${escapeHtml(state.currentRole)}</code>）で対応可能な未完了作業はありません。ロールを切り替えるか、新しい案件を開始してください。</p>`;
@@ -287,7 +298,7 @@ function renderWorkItems() {
   const instMap = new Map(state.instances.map((i) => [i.instance_id, i]));
   const defMap = new Map(state.definitions.map((d) => [d.definitionVersionId, d]));
 
-  container.innerHTML = openItems
+  container.innerHTML = page.rows
     .map((item) => {
       const inst = instMap.get(item.instance_id);
       const def = inst ? defMap.get(inst.definition_version_id) : null;
@@ -590,6 +601,8 @@ function initLibrarySim() {
       }
       if (ROLE_CATALOG.some((r) => r.id === actor.role)) {
         state.currentRole = actor.role;
+        state.worklistPage = 0;
+        state.worklistFocus = { instanceId: actor.instanceId, nodeId: actor.nodeId, activationId: actor.activationId };
         el("roleSelect").value = actor.role;
         state.workItems = [];
         renderWorkItems();
@@ -797,11 +810,13 @@ const refreshController = createWorklistRefreshController({
     renderArchiveBanner();
     renderDeployedDefinitions();
     renderWorkItems();
+    state.worklistFocus = null;
     renderInstances();
     updateLibrarySim();
   },
   onClearWorkItems: () => {
     state.workItems = [];
+    state.worklistFocus = null;
     renderWorkItems();
   },
   onError: (err) => {
@@ -1142,9 +1157,22 @@ function closeRestoreModal() {
 function bindEvents() {
   el("roleSelect").addEventListener("change", async (ev) => {
     state.currentRole = ev.target.value;
+    state.worklistPage = 0;
+    state.worklistFocus = null;
     state.workItems = [];
     renderWorkItems();
     await refreshAll();
+  });
+
+  el("worklistPrev").addEventListener("click", () => {
+    state.worklistFocus = null;
+    state.worklistPage -= 1;
+    renderWorkItems();
+  });
+  el("worklistNext").addEventListener("click", () => {
+    state.worklistFocus = null;
+    state.worklistPage += 1;
+    renderWorkItems();
   });
 
   for (const btn of document.querySelectorAll(".tab-btn")) {
@@ -1235,6 +1263,8 @@ function bindEvents() {
         return;
       }
       state.selectedInstanceId = started.instance.instance_id;
+      state.worklistPage = 0;
+      state.worklistFocus = { instanceId: started.instance.instance_id };
       showStatus(`案件 ${started.instance.instance_id} を開始しました。`);
       await refreshAll();
       setActiveTab("inbox");
@@ -1303,6 +1333,7 @@ function bindEvents() {
       return;
     }
     state.selectedInstanceId = res.instance.instance_id;
+    state.worklistFocus = { instanceId: res.instance.instance_id };
     showStatus(`案件 ${res.instance.instance_id} の作業を完了しました（状態: ${res.instance.status}）。`);
     await refreshAll();
   });

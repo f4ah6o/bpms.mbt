@@ -74,6 +74,7 @@ jobs:
       - name: Run Playwright real-browser E2E tests
         run: |
           npm run test:e2e
+          npm run test:e2e:worklist -- --sizes=1000
           npm run test:e2e:durability
           npm run test:e2e:crash
 

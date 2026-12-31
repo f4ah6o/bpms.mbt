@@ -315,6 +315,7 @@ export function buildLibrarySimScene({
         id: `${inst.instance_id}::${nodeId}`,
         instanceId: inst.instance_id,
         nodeId,
+        activationId: openItem?.activation_id ?? null,
         zoneId: zone.id,
         role,
         actionLabel: instRework && nodeId === "submitReservation" ? "差戻し再提出" : spec.actionLabel,

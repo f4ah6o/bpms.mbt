@@ -4,6 +4,8 @@ import {
   createWorklistRefreshController,
   filterWorklistResult,
   matchesWorklistView,
+  paginateWorklist,
+  WORKLIST_PAGE_SIZE,
 } from "../site/src/worklist-view.mjs";
 
 function deferred() {
@@ -175,4 +177,33 @@ test("R12 UI faulty custom store & fetch errors: clear stale items on latest fai
   assert.equal(nonArrRes.committed, false);
   assert.deepEqual(committed, [], "Non-array workItems result must clear stale items");
   assert.equal(errors.length, 2);
+});
+
+test("R13 pagination bounds DOM rows, preserves order and reaches every item", () => {
+  const rows = Array.from({ length: 10003 }, (_, i) => ({ instance_id: String(i) }));
+  let seen = [];
+  for (let i = 0; i < Math.ceil(rows.length / WORKLIST_PAGE_SIZE); i++) {
+    const result = paginateWorklist(rows, i);
+    assert.equal(result.total, rows.length);
+    assert.ok(result.rows.length <= WORKLIST_PAGE_SIZE);
+    seen.push(...result.rows);
+  }
+  assert.deepEqual(seen, rows);
+  assert.deepEqual(paginateWorklist([], 42), {
+    page: 0, pageCount: 1, start: 0, end: 0, total: 0, rows: [],
+  });
+  assert.equal(paginateWorklist(rows.slice(0, 51), 100).page, 1);
+  assert.equal(paginateWorklist(rows, -1).page, 0);
+  assert.equal(paginateWorklist(rows, NaN).page, 0);
+  assert.equal(paginateWorklist(rows, 0, { instanceId: "10002" }).page, 200);
+  assert.equal(paginateWorklist(rows, 7, { instanceId: "missing" }).page, 7);
+});
+
+
+test("R13 actor focus matches exact node and activation in the same instance, not the first related row", () => {
+  const rows = Array.from({ length: 101 }, (_, i) => ({ instance_id: "shared", node_id: i < 50 ? "a" : "b", activation_id: String(i) }));
+  assert.equal(paginateWorklist(rows, 0, { instanceId: "shared", nodeId: "b" }).page, 1);
+  assert.equal(paginateWorklist(rows, 0, { instanceId: "shared", nodeId: "b", activationId: "100" }).page, 2);
+  assert.equal(paginateWorklist(rows, 1, { instanceId: "shared", nodeId: "a", activationId: "missing" }).page, 1);
+  assert.equal(paginateWorklist([], 2, { instanceId: "shared", nodeId: "b", activationId: "100" }).page, 0);
 });

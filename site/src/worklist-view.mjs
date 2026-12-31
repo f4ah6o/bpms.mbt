@@ -75,3 +75,23 @@ export function createWorklistRefreshController({
     },
   };
 }
+
+// Bound DOM work without changing the store query, sort, or durable schema.
+export const WORKLIST_PAGE_SIZE = 50;
+
+export function paginateWorklist(rows, page = 0, focus = null) {
+  const total = rows.length;
+  const pageCount = Math.max(1, Math.ceil(total / WORKLIST_PAGE_SIZE));
+  let safePage = Math.min(pageCount - 1, Math.max(0, Number.isSafeInteger(page) ? page : 0));
+  if (focus !== null) {
+    const index = rows.findIndex((item) =>
+      item.instance_id === focus.instanceId &&
+      (focus.nodeId == null || item.node_id === focus.nodeId) &&
+      (focus.activationId == null || item.activation_id === focus.activationId),
+    );
+    if (index >= 0) safePage = Math.floor(index / WORKLIST_PAGE_SIZE);
+  }
+  const start = safePage * WORKLIST_PAGE_SIZE;
+  const end = Math.min(total, start + WORKLIST_PAGE_SIZE);
+  return { page: safePage, pageCount, start, end, total, rows: rows.slice(start, end) };
+}

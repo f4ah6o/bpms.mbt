@@ -20,8 +20,8 @@ test("buildLibrarySimScene maps parallel upper/lower shelf reservations simultan
         revision: 4,
         active_nodes: ["reserveUpperVolume", "reserveLowerVolume"],
         work_items: [
-          { node_id: "reserveUpperVolume", candidate_role: "library.upper", status: "open" },
-          { node_id: "reserveLowerVolume", candidate_role: "library.lower", status: "open" },
+          { node_id: "reserveUpperVolume", activation_id: "act-upper", candidate_role: "library.upper", status: "open" },
+          { node_id: "reserveLowerVolume", activation_id: "act-lower", candidate_role: "library.lower", status: "open" },
         ],
         timers: [],
         variables: { bookTitle: "森の図書館学入門（上・下）" },
@@ -37,6 +37,8 @@ test("buildLibrarySimScene maps parallel upper/lower shelf reservations simultan
   const zones = new Set(scene.actors.map((a) => a.zoneId));
   assert.ok(zones.has("upperShelf"));
   assert.ok(zones.has("lowerShelf"));
+  assert.equal(scene.actors.find((a) => a.nodeId === "reserveUpperVolume").activationId, "act-upper");
+  assert.equal(scene.actors.find((a) => a.nodeId === "reserveLowerVolume").activationId, "act-lower");
   assert.ok(scene.actors.every((a) => a.selected === true && a.carryingBook === true));
 });
 

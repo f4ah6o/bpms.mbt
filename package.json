@@ -38,6 +38,7 @@
     "bench:worklist": "node --expose-gc scripts/bench-worklist.mjs",
     "bench:worklist:r12": "node --expose-gc scripts/bench-worklist-r12.mjs",
     "test:e2e": "node tests/browser.e2e.mjs",
+    "test:e2e:worklist": "node tests/worklist-pagination.e2e.mjs",
     "test:e2e:durability": "node tests/durability-multitab.e2e.mjs",
     "test:e2e:crash": "node tests/crash-recovery.e2e.mjs",
     "build:site": "vite build site --config site/vite.config.mjs",

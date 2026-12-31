@@ -181,6 +181,11 @@
             <h2>未完了の作業一覧</h2>
             <span id="inboxRoleHint" class="muted"></span>
           </div>
+          <nav id="worklistPager" class="button-row" aria-label="作業一覧のページ" hidden>
+            <button id="worklistPrev" type="button" class="btn btn-secondary" disabled>前へ</button>
+            <span id="worklistRange" class="muted" aria-live="polite"></span>
+            <button id="worklistNext" type="button" class="btn btn-secondary">次へ</button>
+          </nav>
           <div id="workItemList" class="work-grid"></div>
         </div>
       </section>
