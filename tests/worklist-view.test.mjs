@@ -207,3 +207,79 @@ test("R13 actor focus matches exact node and activation in the same instance, no
   assert.equal(paginateWorklist(rows, 1, { instanceId: "shared", nodeId: "a", activationId: "missing" }).page, 1);
   assert.equal(paginateWorklist([], 2, { instanceId: "shared", nodeId: "b", activationId: "100" }).page, 0);
 });
+
+test("R13 pagination boundary counts (0/1/49/50/51/101), shrink clamp, and stale-response preservation", async () => {
+  const cases = [
+    { n: 0, pageCount: 1, firstLen: 0, pagerHidden: true },
+    { n: 1, pageCount: 1, firstLen: 1, pagerHidden: true },
+    { n: 49, pageCount: 1, firstLen: 49, pagerHidden: true },
+    { n: 50, pageCount: 1, firstLen: 50, pagerHidden: true },
+    { n: 51, pageCount: 2, firstLen: 50, pagerHidden: false },
+    { n: 101, pageCount: 3, firstLen: 50, pagerHidden: false },
+  ];
+  for (const c of cases) {
+    const rows = Array.from({ length: c.n }, (_, i) => ({
+      instance_id: `inst-${i}`,
+      node_id: "submitReservation",
+      activation_id: `act-${i}`,
+    }));
+    const p0 = paginateWorklist(rows, 0);
+    assert.equal(p0.total, c.n);
+    assert.equal(p0.pageCount, c.pageCount);
+    assert.equal(p0.page, 0);
+    assert.equal(p0.rows.length, c.firstLen);
+    assert.equal(p0.pageCount <= 1, c.pagerHidden);
+    // Clamp when shrinking from a higher page
+    const clamped = paginateWorklist(rows, 99);
+    assert.equal(clamped.page, c.pageCount - 1);
+  }
+  // 101 -> 50 shrink clamps page 2 -> page 0
+  const rows101 = Array.from({ length: 101 }, (_, i) => ({ instance_id: `i-${i}`, activation_id: `a-${i}` }));
+  assert.equal(paginateWorklist(rows101, 2).rows.length, 1);
+  const shrunk = paginateWorklist(rows101.slice(0, 50), 2);
+  assert.equal(shrunk.page, 0);
+  assert.equal(shrunk.pageCount, 1);
+  assert.equal(shrunk.rows.length, 50);
+
+  // Stale response must not overwrite newer role's paginated view
+  let currentRole = "patron";
+  let committedPage = null;
+  const pending = [];
+  const ctrl = createWorklistRefreshController({
+    getRole: () => currentRole,
+    fetchSnapshot: async (q) => {
+      const d = deferred();
+      pending.push({ q, d });
+      return d.promise;
+    },
+    onCommit: (snap) => {
+      committedPage = paginateWorklist(snap.workItems, 0);
+    },
+  });
+  const pOld = ctrl.refresh();
+  currentRole = "library.counter";
+  const pNew = ctrl.refresh();
+  const counterRows = Array.from({ length: 55 }, (_, i) => ({
+    key: `c-${i}`,
+    instance_id: `c-${i}`,
+    candidate_role: "library.counter",
+    status: "open",
+  }));
+  pending[1].d.resolve({ workItems: counterRows });
+  await pNew;
+  assert.equal(committedPage.total, 55);
+  assert.equal(committedPage.pageCount, 2);
+  assert.equal(committedPage.rows.length, 50);
+
+  const stalePatronRows = Array.from({ length: 120 }, (_, i) => ({
+    key: `p-${i}`,
+    instance_id: `p-${i}`,
+    candidate_role: "patron",
+    status: "open",
+  }));
+  pending[0].d.resolve({ workItems: stalePatronRows });
+  const staleRes = await pOld;
+  assert.equal(staleRes.stale, true);
+  assert.equal(committedPage.total, 55);
+  assert.equal(committedPage.rows[0].key, "c-0");
+});

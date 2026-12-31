@@ -37,6 +37,7 @@
     "bench:due-timers": "node --expose-gc scripts/bench-due-timers.mjs",
     "bench:worklist": "node --expose-gc scripts/bench-worklist.mjs",
     "bench:worklist:r12": "node --expose-gc scripts/bench-worklist-r12.mjs",
+    "bench:worklist:r13": "node scripts/bench-worklist-r13.mjs",
     "test:e2e": "node tests/browser.e2e.mjs",
     "test:e2e:worklist": "node tests/worklist-pagination.e2e.mjs",
     "test:e2e:durability": "node tests/durability-multitab.e2e.mjs",
